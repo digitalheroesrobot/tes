@@ -2594,8 +2594,12 @@ class OpenArmXRealtimeServoPlayer(Node):
             # with a permanently paused CSV reference.
             paused_error_metric = None
             last_position_progress_time = start_wall_time
-            no_progress_timeout = 2.5
-            progress_epsilon = 0.01
+            no_progress_timeout = 5.0
+            # Error metric is normalized by the 30 mm stop threshold.
+            # 0.0005 therefore represents 0.015 mm of TCP improvement.
+            # The previous 0.01 threshold required 0.30 mm improvement
+            # and falsely declared a slowly correcting Servo as frozen.
+            progress_epsilon = 0.0005
 
             while rclpy.ok():
                 now = time.monotonic()
