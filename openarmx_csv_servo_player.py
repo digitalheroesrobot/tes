@@ -53,6 +53,10 @@ from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import GetCartesianPath
 
 
+class JointLimitMarginError(RuntimeError):
+    """Raised when a planned trajectory violates the configured joint safety margin."""
+
+
 # ============================================================
 # Math utilities
 # ============================================================
@@ -252,7 +256,14 @@ class OpenArmXCSVCircle(Node):
             self.joint_names[6]: (-1.40, 1.40),
         }
 
-        self.joint_limit_margin = 0.02
+        self.joint_limit_margin = float(
+            os.environ.get("OPENARMX_JOINT_LIMIT_MARGIN", "0.02")
+        )
+        # Alternative Cartesian route search when a candidate violates limits.
+        self.limit_replan_attempts = max(
+            1, int(os.environ.get("OPENARMX_LIMIT_REPLAN_ATTEMPTS", "25"))
+        )
+        self.limit_detour_distances = (0.04, 0.08, 0.12)
 
         # ROS state
         self.joint_state = None
@@ -619,6 +630,7 @@ class OpenArmXCSVCircle(Node):
             name: float("-inf")
             for name in self.joint_names
         }
+        violations = []
 
         for index, point in enumerate(trajectory.points):
             if len(point.positions) != len(self.joint_names):
@@ -667,15 +679,15 @@ class OpenArmXCSVCircle(Node):
             minimum = joint_min[name]
             maximum = joint_max[name]
 
-            warning = (
+            violation = (
                 minimum < safe_low
                 or maximum > safe_high
             )
 
             status = (
-                "SAFETY MARGIN WARNING"
-                if warning
-                else "WITHIN SAFETY MARGIN"
+                "REJECTED: JOINT LIMIT MARGIN"
+                if violation
+                else "PASS"
             )
 
             self.get_logger().info(
@@ -685,6 +697,18 @@ class OpenArmXCSVCircle(Node):
                 f"physical=[{low:.5f}, {high:.5f}], "
                 f"safe=[{safe_low:.5f}, {safe_high:.5f}], "
                 f"status={status}"
+            )
+
+            if violation:
+                violations.append(
+                    f"{name}: trajectory=[{minimum:.5f}, {maximum:.5f}], "
+                    f"allowed=[{safe_low:.5f}, {safe_high:.5f}]"
+                )
+
+        if violations:
+            raise JointLimitMarginError(
+                "Trajectory rejected by joint_limit_margin: "
+                + " | ".join(violations)
             )
 
         self.get_logger().info(
@@ -985,6 +1009,50 @@ class OpenArmXCSVCircle(Node):
     # Cartesian planning
     # ========================================================
 
+    def _make_limit_detour_poses(self, start_pose, target_pose):
+        """Generate deterministic Cartesian via-points around the direct segment."""
+        # Midpoint orientation uses a normalized quaternion blend.
+        q0 = tuple(start_pose[3:7])
+        q1 = tuple(target_pose[3:7])
+        if sum(a * b for a, b in zip(q0, q1)) < 0.0:
+            q1 = tuple(-v for v in q1)
+        q_mid = quaternion_normalize(
+            tuple(0.5 * (a + b) for a, b in zip(q0, q1))
+        )
+
+        midpoint = tuple(
+            0.5 * (start_pose[k] + target_pose[k])
+            for k in range(3)
+        )
+
+        # Axial and face-diagonal offsets explore different Cartesian corridors.
+        directions = [
+            (1, 0, 0), (-1, 0, 0),
+            (0, 1, 0), (0, -1, 0),
+            (0, 0, 1), (0, 0, -1),
+            (1, 1, 0), (1, -1, 0),
+            (-1, 1, 0), (-1, -1, 0),
+            (1, 0, 1), (1, 0, -1),
+            (-1, 0, 1), (-1, 0, -1),
+            (0, 1, 1), (0, 1, -1),
+            (0, -1, 1), (0, -1, -1),
+        ]
+
+        candidates = []
+        for distance in self.limit_detour_distances:
+            for direction in directions:
+                norm = math.sqrt(sum(v * v for v in direction))
+                offset = tuple(distance * v / norm for v in direction)
+                via = (
+                    midpoint[0] + offset[0],
+                    midpoint[1] + offset[1],
+                    midpoint[2] + offset[2],
+                    q_mid[0], q_mid[1], q_mid[2], q_mid[3]
+                )
+                candidates.append(via)
+
+        return candidates
+
     def plan_cartesian_segment(self, target_pose):
         if not self.cartesian_client.wait_for_service(
             timeout_sec=10.0
@@ -993,58 +1061,106 @@ class OpenArmXCSVCircle(Node):
                 "/compute_cartesian_path unavailable"
             )
 
-        request = GetCartesianPath.Request()
-
-        request.header.frame_id = self.base_frame
-        request.header.stamp = self.get_clock().now().to_msg()
-
-        request.start_state.is_diff = True
-        request.group_name = self.group_name
-        request.link_name = self.tcp_link
-
-        request.max_step = self.cartesian_max_step
-        request.jump_threshold = 0.0
-        request.avoid_collisions = True
-
-        request.waypoints = [
-            self.pose_to_msg(target_pose).pose
-        ]
-
-        future = self.cartesian_client.call_async(request)
-
-        response = self.wait_future(
-            future,
-            30.0,
-            "Cartesian planning"
+        start_pose = self.get_tcp_pose()
+        detours = self._make_limit_detour_poses(
+            start_pose, target_pose
         )
+        candidates = [None] + detours
+        candidates = candidates[:self.limit_replan_attempts]
 
-        if response is None:
-            raise RuntimeError(
-                "No Cartesian planning response"
+        last_error = None
+
+        for attempt, via_pose in enumerate(candidates, start=1):
+            route_name = (
+                "DIRECT"
+                if via_pose is None
+                else f"DETOUR-{attempt - 1}"
             )
 
-        if response.error_code.val != 1:
-            raise RuntimeError(
-                "Cartesian planning failed: "
-                f"{response.error_code.val}"
-            )
+            try:
+                request = GetCartesianPath.Request()
 
-        fraction = float(response.fraction)
+                request.header.frame_id = self.base_frame
+                request.header.stamp = self.get_clock().now().to_msg()
 
-        self.get_logger().info(
-            f"Cartesian fraction: {fraction:.4f}"
+                request.start_state.is_diff = True
+                request.group_name = self.group_name
+                request.link_name = self.tcp_link
+
+                request.max_step = self.cartesian_max_step
+                request.jump_threshold = 0.0
+                request.avoid_collisions = True
+
+                if via_pose is None:
+                    waypoint_poses = [target_pose]
+                else:
+                    waypoint_poses = [via_pose, target_pose]
+
+                request.waypoints = [
+                    self.pose_to_msg(pose).pose
+                    for pose in waypoint_poses
+                ]
+
+                self.get_logger().info(
+                    f"Cartesian route search {attempt}/"
+                    f"{len(candidates)}: {route_name}"
+                )
+
+                future = self.cartesian_client.call_async(request)
+                response = self.wait_future(
+                    future,
+                    30.0,
+                    f"Cartesian planning ({route_name})"
+                )
+
+                if response is None:
+                    raise RuntimeError(
+                        f"No Cartesian planning response ({route_name})"
+                    )
+
+                if response.error_code.val != 1:
+                    raise RuntimeError(
+                        f"Cartesian planning failed ({route_name}): "
+                        f"{response.error_code.val}"
+                    )
+
+                fraction = float(response.fraction)
+                self.get_logger().info(
+                    f"{route_name} Cartesian fraction: {fraction:.4f}"
+                )
+
+                if fraction < self.cartesian_min_fraction:
+                    raise RuntimeError(
+                        f"{route_name} path incomplete: {fraction:.4f}"
+                    )
+
+                trajectory = response.solution
+                self.validate_trajectory(trajectory)
+
+                self.get_logger().info(
+                    f"VALID ROUTE FOUND: {route_name} "
+                    f"(attempt {attempt}/{len(candidates)})"
+                )
+                return trajectory
+
+            except JointLimitMarginError as exc:
+                last_error = exc
+                self.get_logger().warning(
+                    f"{route_name} rejected by joint_limit_margin: {exc}"
+                )
+
+            except RuntimeError as exc:
+                last_error = exc
+                self.get_logger().warning(
+                    f"{route_name} unavailable; trying another route: {exc}"
+                )
+
+        raise RuntimeError(
+            "NO SAFE CARTESIAN ROUTE FOUND. "
+            f"All {len(candidates)} route attempts failed. "
+            "Robot motion was not started for this waypoint. "
+            f"Last error: {last_error}"
         )
-
-        if fraction < self.cartesian_min_fraction:
-            raise RuntimeError(
-                f"Cartesian path incomplete: {fraction:.4f}"
-            )
-
-        trajectory = response.solution
-
-        self.validate_trajectory(trajectory)
-
-        return trajectory
 
     # ========================================================
     # MoveIt execution
