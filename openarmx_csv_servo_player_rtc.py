@@ -908,11 +908,13 @@ class OpenArmXRealtimeServoPlayer(Node):
 
     def validate_trajectory(self, robot_trajectory, start_positions):
         """
-        Validate MoveIt output against structural and hard limits.
+        Validate MoveIt output against structural, physical, and soft limits.
 
-        Soft joint margins remain available for diagnostics, but
-        they do not reject a trajectory. Physical joint limits,
-        finite values, joint names, and timing are still enforced.
+        Physical limits are always hard limits. The configured soft margin
+        is also enforced for the planned path, except that a joint which
+        starts outside the soft interval may move only inward until it
+        re-enters the interval. This prevents execution interpolation and
+        small tracking overshoot from reaching a physical stop.
         """
         trajectory = robot_trajectory.joint_trajectory
         names = list(trajectory.joint_names)
@@ -1083,8 +1085,28 @@ class OpenArmXRealtimeServoPlayer(Node):
 
         # ====================================================
         # Validate every trajectory point against hard physical
-        # limits. Soft margins are reported diagnostically only.
+        # limits AND the soft safety envelope.
+        #
+        # If a joint starts outside the soft interval, only the
+        # initial inward recovery is allowed. Once it re-enters
+        # the interval, every remaining point must stay inside.
         # ====================================================
+
+        previous_positions = dict(start_positions)
+        recovery_side = {}
+
+        for name in self.joint_names:
+            safe_low, safe_high = self.safe_bounds(name)
+            start_value = start_positions[name]
+
+            if start_value < safe_low:
+                recovery_side[name] = "LOW"
+            elif start_value > safe_high:
+                recovery_side[name] = "HIGH"
+            else:
+                recovery_side[name] = None
+
+        comparison_epsilon = 1e-9
 
         for point_index, point in enumerate(trajectory.points):
 
@@ -1120,10 +1142,51 @@ class OpenArmXRealtimeServoPlayer(Node):
                 if value < low or value > high:
                     raise RuntimeError(
                         f"PHYSICAL JOINT LIMIT EXCEEDED: "
-                        f"{name}={value:.5f}, "
-                        f"physical=[{low:.5f},{high:.5f}], "
+                        f"{name}={value:.7f}, "
+                        f"physical=[{low:.7f},{high:.7f}], "
                         f"trajectory_point={point_index}"
                     )
+
+                safe_low, safe_high = self.safe_bounds(name)
+                side = recovery_side[name]
+                previous_value = previous_positions[name]
+
+                if side == "LOW":
+                    if value < previous_value - comparison_epsilon:
+                        raise RuntimeError(
+                            f"SOFT SAFETY VIOLATION: {name} moves "
+                            f"farther below its safe interval "
+                            f"({previous_value:.7f} -> {value:.7f}); "
+                            f"safe=[{safe_low:.7f},{safe_high:.7f}], "
+                            f"trajectory_point={point_index}"
+                        )
+
+                    if value >= safe_low:
+                        recovery_side[name] = None
+
+                elif side == "HIGH":
+                    if value > previous_value + comparison_epsilon:
+                        raise RuntimeError(
+                            f"SOFT SAFETY VIOLATION: {name} moves "
+                            f"farther above its safe interval "
+                            f"({previous_value:.7f} -> {value:.7f}); "
+                            f"safe=[{safe_low:.7f},{safe_high:.7f}], "
+                            f"trajectory_point={point_index}"
+                        )
+
+                    if value <= safe_high:
+                        recovery_side[name] = None
+
+                elif value < safe_low or value > safe_high:
+                    raise RuntimeError(
+                        f"SOFT SAFETY VIOLATION: {name}={value:.7f}, "
+                        f"safe=[{safe_low:.7f},{safe_high:.7f}], "
+                        f"trajectory_point={point_index}. "
+                        "The planned path must retain the configured "
+                        "clearance from physical joint limits."
+                    )
+
+                previous_positions[name] = value
 
                 joint_min[name] = min(
                     joint_min[name],
@@ -1159,7 +1222,7 @@ class OpenArmXRealtimeServoPlayer(Node):
                 f"max={joint_max[name]:.5f}, "
                 f"physical=[{low:.5f},{high:.5f}], "
                 f"safe=[{safe_low:.5f},{safe_high:.5f}], "
-                f"status=VALIDATED"
+                f"status=PHYSICAL + SOFT LIMITS VALIDATED"
             )
 
         self.get_logger().info(
