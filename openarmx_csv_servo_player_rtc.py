@@ -2219,6 +2219,11 @@ class OpenArmXRealtimeServoPlayer(Node):
         )
 
         servo_started = False
+        # Capture the command-frame orientation before starting Servo.
+        # The RTC loop refreshes this transform on every control cycle;
+        # this initial value is used for target acquisition and safe-stop
+        # zero-velocity publication.
+        command_q = self.get_command_frame_orientation()
 
         try:
             # Initialize runtime soft safety from actual joint state.
