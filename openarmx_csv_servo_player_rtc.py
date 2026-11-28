@@ -2321,10 +2321,16 @@ class OpenArmXRealtimeServoPlayer(Node):
 
                     return
 
+                # Refresh the command-frame orientation for every
+                # command. This keeps the world-to-command conversion
+                # synchronized with the latest TF rather than reusing
+                # a transform captured before the correction motion.
+                live_command_q = self.get_command_frame_orientation()
+
                 self.publish_servo_velocity(
                     linear,
                     angular,
-                    command_q
+                    live_command_q
                 )
 
                 if now - last_log_time >= self.status_period:
@@ -2408,7 +2414,6 @@ class OpenArmXRealtimeServoPlayer(Node):
             f"Waypoints: {len(points)}"
         )
 
-        command_q = self.get_command_frame_orientation()
         servo_started = False
 
         try:
@@ -2420,6 +2425,19 @@ class OpenArmXRealtimeServoPlayer(Node):
                 SERVO_START_SERVICE
             )
             servo_started = True
+
+            # Confirm that a MoveIt Servo subscriber is connected before
+            # attempting to move the physical robot.
+            self.spin_wait(0.10)
+            subscriber_count = self.servo_pub.get_subscription_count()
+            self.get_logger().info(
+                f"Servo command subscribers: {subscriber_count}"
+            )
+            if subscriber_count < 1:
+                raise RuntimeError(
+                    f"No subscriber connected to {SERVO_COMMAND_TOPIC}. "
+                    "Servo commands cannot reach MoveIt Servo."
+                )
 
             # Initial TCP target acquisition.
             self.move_to_initial_target(
@@ -2441,6 +2459,13 @@ class OpenArmXRealtimeServoPlayer(Node):
 
             last_log_time = 0.0
             final_correction_started = None
+
+            # Detect a frozen Servo/TCP response instead of waiting forever
+            # with a permanently paused CSV reference.
+            best_position_error = float("inf")
+            last_position_progress_time = start_wall_time
+            no_progress_timeout = 2.5
+            progress_epsilon = 0.0005
 
             while rclpy.ok():
                 now = time.monotonic()
@@ -2480,6 +2505,36 @@ class OpenArmXRealtimeServoPlayer(Node):
 
                 time_scale = self.calculate_time_scale(pe, oe)
 
+                # Track whether the measured TCP is actually approaching
+                # its current reference. If Servo commands are being
+                # published but feedback does not improve, abort safely.
+                if pe < best_position_error - progress_epsilon:
+                    best_position_error = pe
+                    last_position_progress_time = now
+
+                if (
+                    time_scale == 0.0
+                    and now - last_position_progress_time
+                    > no_progress_timeout
+                ):
+                    status_text = (
+                        str(self.servo_status)
+                        if self.servo_status is not None
+                        else "not received"
+                    )
+                    subscriber_count = (
+                        self.servo_pub.get_subscription_count()
+                    )
+                    raise RuntimeError(
+                        f"Group {group_id}: TCP made no measurable "
+                        f"progress for {no_progress_timeout:.1f}s while "
+                        f"reference time was paused. "
+                        f"position_error={pe * 1000:.2f}mm, "
+                        f"Servo status={status_text}, "
+                        f"command subscribers={subscriber_count}. "
+                        "Aborting instead of holding a frozen trajectory."
+                    )
+
                 phase = "TRACKING"
 
                 if virtual_time >= trajectory_duration:
@@ -2506,10 +2561,13 @@ class OpenArmXRealtimeServoPlayer(Node):
                     time_scale
                 )
 
+                # Use the latest command-frame TF on every RTC cycle.
+                live_command_q = self.get_command_frame_orientation()
+
                 self.publish_servo_velocity(
                     result["linear"],
                     result["angular"],
-                    command_q
+                    live_command_q
                 )
 
                 # When time_scale is zero, the CSV reference pauses while
