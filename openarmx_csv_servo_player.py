@@ -42,10 +42,12 @@ from rclpy.action import ActionClient
 
 import tf2_ros
 
-from geometry_msgs.msg import PoseStamped, TwistStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped, Point
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Int8
 from std_srvs.srv import Trigger
+from visualization_msgs.msg import Marker, MarkerArray
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import GetCartesianPath
@@ -223,13 +225,15 @@ class OpenArmXCSVCircle(Node):
         self.cartesian_min_fraction = 0.999
         self.max_csv_jump = 0.50
 
-        # Servo
-        self.servo_rate = 100.0
-        self.servo_linear_gain = 0.8
-        self.servo_angular_gain = 0.8
-        self.max_linear_speed = 0.008
-        self.max_angular_speed = 0.04
-        self.max_correction_time = 15.0
+        # Servo tuning (environment-overridable; SI units)
+        # The higher limits reduce slow endpoint corrections while the
+        # proportional controller still tapers speed near the target.
+        self.servo_rate = float(os.environ.get("OPENARMX_SERVO_RATE", "100.0"))
+        self.servo_linear_gain = float(os.environ.get("OPENARMX_SERVO_LINEAR_GAIN", "0.8"))
+        self.servo_angular_gain = float(os.environ.get("OPENARMX_SERVO_ANGULAR_GAIN", "0.8"))
+        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.020"))
+        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.10"))
+        self.max_correction_time = float(os.environ.get("OPENARMX_SERVO_MAX_CORRECTION_TIME", "15.0"))
 
         # Feedback freshness
         self.max_feedback_age = 0.5
@@ -276,6 +280,35 @@ class OpenArmXCSVCircle(Node):
             10
         )
 
+        # RViz trajectory visualization.
+        # TRANSIENT_LOCAL keeps the most recent path available to RViz
+        # even when RViz subscribes after this node has published it.
+        marker_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL
+        )
+        self.target_path_pub = self.create_publisher(
+            MarkerArray,
+            "/openarmx/target_path_markers",
+            marker_qos
+        )
+        self.actual_path_pub = self.create_publisher(
+            MarkerArray,
+            "/openarmx/actual_path_markers",
+            marker_qos
+        )
+        self.actual_path = []
+        self.record_actual_path = False
+        self.last_actual_marker_publish = 0.0
+        self.actual_path_sample_period = 1.0 / 30.0
+        self.actual_marker_publish_period = 0.20
+        self.actual_path_max_points = 50000
+        self.actual_path_timer = self.create_timer(
+            self.actual_path_sample_period,
+            self.actual_path_timer_callback
+        )
+
         # Services
         self.cartesian_client = self.create_client(
             GetCartesianPath,
@@ -306,6 +339,120 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info(
             f"Execution enabled: {self.execute_enabled}"
         )
+
+    # ========================================================
+    # RViz trajectory visualization
+    # ========================================================
+
+    def _make_path_marker(self, marker_id, marker_type, color, width):
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = "openarmx_csv_paths"
+        marker.id = marker_id
+        marker.type = marker_type
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = width
+        marker.scale.y = width
+        marker.scale.z = width
+        marker.color.r = float(color[0])
+        marker.color.g = float(color[1])
+        marker.color.b = float(color[2])
+        marker.color.a = float(color[3])
+        return marker
+
+    @staticmethod
+    def _point_msg(pose):
+        point = Point()
+        point.x, point.y, point.z = pose[0], pose[1], pose[2]
+        return point
+
+    def publish_target_path(self, groups):
+        marker_array = MarkerArray()
+        marker_id = 0
+
+        for group_id, waypoints in groups.items():
+            if not waypoints:
+                continue
+
+            line = self._make_path_marker(
+                marker_id, Marker.LINE_STRIP, (0.10, 0.95, 0.20, 1.0), 0.003
+            )
+            line.points = [
+                self._point_msg(item["pose"]) for item in waypoints
+            ]
+            marker_array.markers.append(line)
+            marker_id += 1
+
+            points = self._make_path_marker(
+                marker_id, Marker.SPHERE_LIST, (0.25, 1.0, 0.35, 0.85), 0.008
+            )
+            points.points = [
+                self._point_msg(item["pose"]) for item in waypoints
+            ]
+            marker_array.markers.append(points)
+            marker_id += 1
+
+        self.target_path_pub.publish(marker_array)
+        total = sum(len(items) for items in groups.values())
+        self.get_logger().info(
+            f"RViz target path published: {total} waypoints, "
+            f"{len(groups)} groups -> /openarmx/target_path_markers"
+        )
+
+    def publish_actual_path(self):
+        marker_array = MarkerArray()
+
+        line = self._make_path_marker(
+            0, Marker.LINE_STRIP, (1.0, 0.12, 0.08, 1.0), 0.003
+        )
+        line.points = [
+            self._point_msg(pose) for pose in self.actual_path
+        ]
+        marker_array.markers.append(line)
+
+        if self.actual_path:
+            current = self._make_path_marker(
+                1, Marker.SPHERE, (1.0, 0.35, 0.05, 1.0), 0.014
+            )
+            current.pose.position = self._point_msg(self.actual_path[-1])
+            marker_array.markers.append(current)
+
+        self.actual_path_pub.publish(marker_array)
+
+    def actual_path_timer_callback(self):
+        if not self.record_actual_path:
+            return
+
+        try:
+            if not self.tf_buffer.can_transform(
+                self.base_frame, self.tcp_link, Time()
+            ):
+                return
+
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame, self.tcp_link, Time()
+            )
+            p = transform.transform.translation
+            q = transform.transform.rotation
+            pose = (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
+
+            if not all(math.isfinite(value) for value in pose):
+                return
+
+            self.actual_path.append(pose)
+            if len(self.actual_path) > self.actual_path_max_points:
+                # Bound memory and marker payload size during long sessions.
+                self.actual_path = self.actual_path[::2]
+
+            now = time.monotonic()
+            if now - self.last_actual_marker_publish >= self.actual_marker_publish_period:
+                self.publish_actual_path()
+                self.last_actual_marker_publish = now
+
+        except Exception as exc:
+            self.get_logger().debug(f"Actual path sampling skipped: {exc}")
 
     # ========================================================
     # ROS callbacks
@@ -1218,10 +1365,17 @@ class OpenArmXCSVCircle(Node):
             f"  qw={initial_pose[6]:.6f}"
         )
 
-        # 4. CSV
+        # 4. CSV and publish the complete target trajectory before motion.
         self.get_logger().info("STEP 3: Loading CSV")
 
         groups = self.load_csv()
+        self.publish_target_path(groups)
+
+        self.actual_path.clear()
+        self.actual_path.append(initial_pose)
+        self.last_actual_marker_publish = 0.0
+        self.record_actual_path = True
+        self.publish_actual_path()
 
         total = sum(
             len(points)
@@ -1256,12 +1410,22 @@ class OpenArmXCSVCircle(Node):
                     f"Progress: {completed}/{total}"
                 )
 
+        self.record_actual_path = False
+        self.publish_actual_path()
+
         self.get_logger().info(
             "========== CSV PLAYBACK FINISHED =========="
         )
 
         self.get_logger().info(
             f"Completed: {completed}/{total}"
+        )
+        self.get_logger().info(
+            f"Actual TCP samples recorded: {len(self.actual_path)}"
+        )
+        self.get_logger().info(
+            "RViz topics: /openarmx/target_path_markers (green), "
+            "/openarmx/actual_path_markers (red)"
         )
 
 
@@ -1311,6 +1475,12 @@ def main():
         exit_code = 1
 
     finally:
+        try:
+            node.record_actual_path = False
+            node.publish_actual_path()
+        except Exception:
+            pass
+
         if args.execute:
             try:
                 node.publish_zero_velocity()
