@@ -20,6 +20,24 @@ TARGET TOLERANCE
 Position: <= 5 mm
 Orientation: <= 3 degrees
 
+RVIZ PATHS
+----------
+Green target trajectory: /openarmx/target_path_markers
+Red measured TCP trajectory: /openarmx/actual_path_markers
+Both use the world frame and transient-local QoS.
+
+SERVO TUNING
+------------
+The following environment variables can tune the endpoint correction:
+OPENARMX_SERVO_RATE
+OPENARMX_SERVO_LINEAR_GAIN
+OPENARMX_SERVO_ANGULAR_GAIN
+OPENARMX_SERVO_LINEAR_SPEED       (m/s)
+OPENARMX_SERVO_ANGULAR_SPEED      (rad/s)
+OPENARMX_SERVO_LINEAR_ACCEL       (m/s^2)
+OPENARMX_SERVO_ANGULAR_ACCEL      (rad/s^2)
+OPENARMX_SERVO_MAX_CORRECTION_TIME (s)
+
 DEFAULT
 -------
 DRY RUN. No physical motion.
@@ -225,16 +243,16 @@ class OpenArmXCSVCircle(Node):
         self.cartesian_min_fraction = 0.999
         self.max_csv_jump = 0.50
 
-        # Servo
-        self.servo_rate = 100.0
-        self.servo_linear_gain = 0.8
-        self.servo_angular_gain = 0.8
-        # Faster coarse correction; proportional control naturally slows near target.
-        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015"))
-        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08"))
-        self.max_correction_time = 15.0
-        self.max_linear_acceleration = 0.12
-        self.max_angular_acceleration = 0.8
+        # Servo tuning: moderate higher speed limits, with the existing
+        # proportional correction and vector slew limiting retained.
+        self.servo_rate = float(os.environ.get("OPENARMX_SERVO_RATE", "100.0"))
+        self.servo_linear_gain = float(os.environ.get("OPENARMX_SERVO_LINEAR_GAIN", "0.8"))
+        self.servo_angular_gain = float(os.environ.get("OPENARMX_SERVO_ANGULAR_GAIN", "0.8"))
+        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.020"))
+        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.10"))
+        self.max_correction_time = float(os.environ.get("OPENARMX_SERVO_MAX_CORRECTION_TIME", "15.0"))
+        self.max_linear_acceleration = float(os.environ.get("OPENARMX_SERVO_LINEAR_ACCEL", "0.12"))
+        self.max_angular_acceleration = float(os.environ.get("OPENARMX_SERVO_ANGULAR_ACCEL", "0.8"))
         self.servo_log_period = 0.25
         self.command_tf_cache_period = 0.5
 
@@ -370,6 +388,9 @@ class OpenArmXCSVCircle(Node):
                     max(0.0, end_time - time.monotonic())
                 )
             )
+            # Keep the measured TCP trace alive during all waits, not only
+            # during MoveIt action waits and the Servo correction loop.
+            self._sample_actual_pose_nonblocking()
 
     def wait_future(self, future, timeout, description):
         start = time.monotonic()
@@ -1403,6 +1424,18 @@ class OpenArmXCSVCircle(Node):
         )
         self.get_logger().info(
             f"MoveIt group: {self.group_name}"
+        )
+        self.get_logger().info(
+            "Servo tuning: "
+            f"rate={self.servo_rate:.1f}Hz, "
+            f"linear_max={self.max_linear_speed:.3f}m/s, "
+            f"angular_max={self.max_angular_speed:.3f}rad/s, "
+            f"linear_accel={self.max_linear_acceleration:.3f}m/s^2, "
+            f"angular_accel={self.max_angular_acceleration:.3f}rad/s^2"
+        )
+        self.get_logger().info(
+            "RViz paths: green=/openarmx/target_path_markers, "
+            "red=/openarmx/actual_path_markers, frame=world"
         )
 
         self.get_logger().info(
