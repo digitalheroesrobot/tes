@@ -2496,17 +2496,19 @@ class OpenArmXRealtimeServoPlayer(Node):
         position_error,
         orientation_error
     ):
+        """
+        Pause CSV reference progression whenever TCP tracking error is
+        outside the configured endpoint tolerance.
+
+        While paused, the caller scales feedforward to zero, so the Servo
+        command consists of P feedback only. Resume the CSV clock only
+        after both position and orientation errors are back within tolerance.
+        """
         if (
-            position_error >= self.stop_position_error
-            or orientation_error >= self.stop_orientation_error
+            position_error > self.position_tolerance
+            or orientation_error > self.orientation_tolerance
         ):
             return 0.0
-
-        if (
-            position_error >= self.slow_position_error
-            or orientation_error >= self.slow_orientation_error
-        ):
-            return 0.25
 
         return 1.0
 
