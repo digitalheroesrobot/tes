@@ -235,12 +235,14 @@ class OpenArmXCSVCircle(Node):
         self.path_smoothing_max_offset = 0.004
         self.max_csv_jump = 0.50
 
-        # Servo
-        self.servo_rate = 30.0
+        # Servo endpoint correction.
+        # Higher update rate and speed caps reduce correction latency.
+        # The proportional correction law and endpoint-only workflow remain unchanged.
+        self.servo_rate = 50.0
         self.servo_linear_gain = 0.8
         self.servo_angular_gain = 0.8
-        self.max_linear_speed = 0.008
-        self.max_angular_speed = 0.04
+        self.max_linear_speed = 0.015
+        self.max_angular_speed = 0.08
         self.max_correction_time = 15.0
 
         # Feedback freshness
@@ -305,8 +307,8 @@ class OpenArmXCSVCircle(Node):
         )
 
         self.actual_path_recording = False
-        self.actual_path_min_spacing = 0.0002  # 0.2 mm
-        self.actual_path_max_points = 10000
+        self.actual_path_min_spacing = 0.0001  # 0.1 mm
+        self.actual_path_max_points = 20000
         self.actual_path_marker = Marker()
         self.actual_path_marker.header.frame_id = self.base_frame
         self.actual_path_marker.ns = "actual_tcp_path"
@@ -319,7 +321,7 @@ class OpenArmXCSVCircle(Node):
         self.actual_path_marker.color.b = 0.10
         self.actual_path_marker.color.a = 1.0
         self.actual_path_timer = self.create_timer(
-            0.05, self.update_actual_path  # sample at 20 Hz
+            0.02, self.update_actual_path  # sample at 50 Hz
         )
 
         # Services
@@ -374,6 +376,13 @@ class OpenArmXCSVCircle(Node):
         marker_array = MarkerArray()
         stamp = self.get_clock().now().to_msg()
 
+        # Remove markers left by a previous run before drawing this run.
+        clear_marker = Marker()
+        clear_marker.header.frame_id = self.base_frame
+        clear_marker.header.stamp = stamp
+        clear_marker.action = Marker.DELETEALL
+        marker_array.markers.append(clear_marker)
+
         for marker_id, (group_id, waypoints) in enumerate(groups.items()):
             marker = Marker()
             marker.header.frame_id = self.base_frame
@@ -395,6 +404,10 @@ class OpenArmXCSVCircle(Node):
                 point.x, point.y, point.z = pose[0], pose[1], pose[2]
                 marker.points.append(point)
 
+            # LINE_STRIP needs at least two points to be visible.
+            if len(marker.points) == 1:
+                marker.points.append(marker.points[0])
+
             marker_array.markers.append(marker)
 
         self.target_path_pub.publish(marker_array)
@@ -410,15 +423,21 @@ class OpenArmXCSVCircle(Node):
         self.actual_path_marker.header.stamp = self.get_clock().now().to_msg()
         self.actual_path_recording = True
 
+        # Clear the previous run's red trace, then publish this run's start.
+        clear_marker = Marker()
+        clear_marker.header.frame_id = self.base_frame
+        clear_marker.header.stamp = self.actual_path_marker.header.stamp
+        clear_marker.action = Marker.DELETEALL
+
         point = Point()
         point.x, point.y, point.z = initial_pose[0:3]
         self.actual_path_marker.points.append(point)
         self.actual_path_pub.publish(
-            MarkerArray(markers=[self.actual_path_marker])
+            MarkerArray(markers=[clear_marker, self.actual_path_marker])
         )
         self.get_logger().info(
             "RViz measured TCP path recording started: "
-            "/openarmx/actual_path_markers (20 Hz TF sampling)"
+            "/openarmx/actual_path_markers (50 Hz TF sampling)"
         )
 
     def update_actual_path(self):
