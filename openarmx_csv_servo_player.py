@@ -229,8 +229,9 @@ class OpenArmXCSVCircle(Node):
         self.servo_rate = 100.0
         self.servo_linear_gain = 0.8
         self.servo_angular_gain = 0.8
-        self.max_linear_speed = 0.008
-        self.max_angular_speed = 0.04
+        # Faster coarse correction; proportional control naturally slows near target.
+        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015"))
+        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08"))
         self.max_correction_time = 15.0
         self.max_linear_acceleration = 0.12
         self.max_angular_acceleration = 0.8
@@ -380,6 +381,7 @@ class OpenArmXCSVCircle(Node):
                 )
 
             rclpy.spin_once(self, timeout_sec=0.02)
+            self._sample_actual_pose_nonblocking()
 
         if not future.done():
             raise RuntimeError(
@@ -859,18 +861,27 @@ class OpenArmXCSVCircle(Node):
         clear.action = Marker.DELETEALL
         markers.markers.append(clear)
 
+        # Keep group boundaries separate: do not draw false connections
+        # across intentional CSV group breaks.
+        for marker_index, (group_id, waypoints) in enumerate(groups.items()):
+            group_points = []
+            for waypoint in waypoints:
+                point = Point()
+                point.x, point.y, point.z = waypoint["pose"][:3]
+                group_points.append(point)
+            if len(group_points) >= 2:
+                markers.markers.append(
+                    self._make_path_marker(
+                        group_points, f"target_group_{group_id}", marker_index,
+                        (0.05, 0.95, 0.15, 1.0), 0.003
+                    )
+                )
+
         points = []
         for pose in self.target_path:
             point = Point()
             point.x, point.y, point.z = pose[:3]
             points.append(point)
-
-        if len(points) >= 2:
-            markers.markers.append(
-                self._make_path_marker(
-                    points, "target_path", 0, (0.05, 0.95, 0.15, 1.0), 0.003
-                )
-            )
 
         # Small spheres make individual CSV targets visible in RViz.
         target_points = Marker()
@@ -911,6 +922,30 @@ class OpenArmXCSVCircle(Node):
         if force or now - self.last_actual_publish >= 0.05:
             self.publish_actual_path()
             self.last_actual_publish = now
+
+    def _sample_actual_pose_nonblocking(self):
+        """Sample the latest TCP TF during blocking MoveIt/action waits."""
+        if not hasattr(self, "actual_path_pub"):
+            return
+        now = time.monotonic()
+        if now - self.last_actual_publish < 0.05:
+            return
+        try:
+            if not self.tf_buffer.can_transform(
+                self.base_frame, self.tcp_link, Time()
+            ):
+                return
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame, self.tcp_link, Time()
+            )
+            p = transform.transform.translation
+            q = transform.transform.rotation
+            pose = (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
+            if all(math.isfinite(value) for value in pose):
+                self.record_actual_pose(pose, force=False)
+        except Exception:
+            # Visualization must never interrupt robot execution.
+            return
 
     def publish_actual_path(self):
         from geometry_msgs.msg import Point
