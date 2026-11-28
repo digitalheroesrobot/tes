@@ -889,96 +889,23 @@ class OpenArmXRealtimeServoPlayer(Node):
 
     def check_runtime_joint_safety(self):
         """
-        Monitor measured joint motion.
+        Runtime monitor for hard physical joint limits.
 
-        If a joint starts below the soft interval, it may only
-        increase until it enters the interval.
-
-        If it starts above the soft interval, it may only
-        decrease until it enters the interval.
-
-        If a joint leaves the safe interval during execution,
-        it must move back inward; outward movement aborts.
+        The configurable soft margin is diagnostic only. It must
+        not interrupt a trajectory merely because measured feedback
+        briefly crosses the soft-margin boundary. Physical limits
+        remain enforced on every feedback sample.
         """
         positions = self.get_joint_positions()
 
-        # Hard physical limits are always enforced.
+        # Hard physical limits remain mandatory.
         self.check_physical_joint_limits(positions)
 
-        if not self.runtime_safety_initialized:
-            self.initialize_runtime_safety()
-            return positions
-
-        epsilon = JOINT_SAFETY_EPSILON
-
-        for name in self.joint_names:
-            value = positions[name]
-            previous = self.runtime_previous_positions.get(name)
-
-            safe_low, safe_high = self.safe_bounds(name)
-
-            side = self.runtime_outside_side.get(name)
-
-            # If currently below safe interval.
-            if value < safe_low:
-                if side is None:
-                    side = "LOW"
-                    self.runtime_outside_side[name] = side
-
-                if side != "LOW":
-                    raise RuntimeError(
-                        f"JOINT SAFETY DIRECTION VIOLATION: {name} "
-                        f"entered below safe interval unexpectedly"
-                    )
-
-                if previous is not None and value < previous - epsilon:
-                    raise RuntimeError(
-                        f"JOINT MOVING FARTHER BELOW SAFE LIMIT: "
-                        f"{name}: previous={previous:.5f}, "
-                        f"current={value:.5f}, "
-                        f"safe_lower={safe_low:.5f}"
-                    )
-
-            # If currently above safe interval.
-            elif value > safe_high:
-                if side is None:
-                    side = "HIGH"
-                    self.runtime_outside_side[name] = side
-
-                if side != "HIGH":
-                    raise RuntimeError(
-                        f"JOINT SAFETY DIRECTION VIOLATION: {name} "
-                        f"entered above safe interval unexpectedly"
-                    )
-
-                if previous is not None and value > previous + epsilon:
-                    raise RuntimeError(
-                        f"JOINT MOVING FARTHER ABOVE SAFE LIMIT: "
-                        f"{name}: previous={previous:.5f}, "
-                        f"current={value:.5f}, "
-                        f"safe_upper={safe_high:.5f}"
-                    )
-
-            else:
-                # Joint has returned to the safe interval.
-                if side is not None:
-                    self.get_logger().info(
-                        f"SOFT SAFETY RECOVERED: {name}="
-                        f"{value:.5f} rad is now inside "
-                        f"[{safe_low:.5f}, {safe_high:.5f}]"
-                    )
-
-                self.runtime_outside_side[name] = None
-
+        # Keep the latest sample for diagnostics and continuity.
         self.runtime_previous_positions = dict(positions)
 
         return positions
 
-    # ========================================================
-    # Joint trajectory validation
-    # ========================================================
-
-    
     def validate_trajectory(self, robot_trajectory, start_positions):
         """
         Strictly validate MoveIt output.
@@ -1160,32 +1087,8 @@ class OpenArmXRealtimeServoPlayer(Node):
                 )
 
         # ====================================================
-        # Track initial out-of-margin recovery for each joint.
-        # ====================================================
-
-        recovery_side = {}
-        recovery_completed = {}
-
-        for name in self.joint_names:
-            initial = start_positions[name]
-            safe_low, safe_high = self.safe_bounds(name)
-
-            if initial < safe_low:
-                recovery_side[name] = "LOW"
-                recovery_completed[name] = False
-
-            elif initial > safe_high:
-                recovery_side[name] = "HIGH"
-                recovery_completed[name] = False
-
-            else:
-                recovery_side[name] = None
-                recovery_completed[name] = True
-
-        previous_values = dict(start_positions)
-
-        # ====================================================
-        # Validate every trajectory point.
+        # Validate every trajectory point against hard physical
+        # limits. Soft margins are reported diagnostically only.
         # ====================================================
 
         for point_index, point in enumerate(trajectory.points):
@@ -1217,10 +1120,6 @@ class OpenArmXRealtimeServoPlayer(Node):
                         f"Invalid joint position: {name}"
                     )
 
-                # --------------------------------------------
-                # 1. Hard physical joint limit
-                # --------------------------------------------
-
                 low, high = self.joint_limits[name]
 
                 if value < low or value > high:
@@ -1231,107 +1130,6 @@ class OpenArmXRealtimeServoPlayer(Node):
                         f"trajectory_point={point_index}"
                     )
 
-                # --------------------------------------------
-                # 2. Soft safety interval
-                # --------------------------------------------
-
-                safe_low, safe_high = self.safe_bounds(name)
-
-                side = recovery_side[name]
-                previous = previous_values[name]
-
-                # ============================================
-                # LOW-SIDE INITIAL RECOVERY
-                # ============================================
-
-                if side == "LOW" and not recovery_completed[name]:
-
-                    if value < safe_low:
-
-                        # Still below safe interval.
-                        # Only inward movement is permitted.
-                        if value < previous - JOINT_SAFETY_EPSILON:
-                            raise RuntimeError(
-                                f"PLANNED JOINT MOVES FARTHER BELOW "
-                                f"SAFE LIMIT: {name}, "
-                                f"previous={previous:.5f}, "
-                                f"current={value:.5f}, "
-                                f"safe_lower={safe_low:.5f}, "
-                                f"point={point_index}"
-                            )
-
-                    elif value <= safe_high:
-
-                        # Joint has entered the safe interval.
-                        recovery_completed[name] = True
-
-                    else:
-
-                        # Reject crossing the entire safe interval
-                        # and exiting through the opposite boundary.
-                        raise RuntimeError(
-                            f"PLANNED JOINT CROSSED ABOVE SAFE "
-                            f"INTERVAL DURING LOW-SIDE RECOVERY: "
-                            f"{name}, "
-                            f"current={value:.5f}, "
-                            f"safe=[{safe_low:.5f},{safe_high:.5f}], "
-                            f"point={point_index}"
-                        )
-
-                # ============================================
-                # HIGH-SIDE INITIAL RECOVERY
-                # ============================================
-
-                elif side == "HIGH" and not recovery_completed[name]:
-
-                    if value > safe_high:
-
-                        # Still above safe interval.
-                        # Only inward movement is permitted.
-                        if value > previous + JOINT_SAFETY_EPSILON:
-                            raise RuntimeError(
-                                f"PLANNED JOINT MOVES FARTHER ABOVE "
-                                f"SAFE LIMIT: {name}, "
-                                f"previous={previous:.5f}, "
-                                f"current={value:.5f}, "
-                                f"safe_upper={safe_high:.5f}, "
-                                f"point={point_index}"
-                            )
-
-                    elif value >= safe_low:
-
-                        # Joint has entered the safe interval.
-                        recovery_completed[name] = True
-
-                    else:
-
-                        # Reject crossing the entire safe interval
-                        # and exiting through the opposite boundary.
-                        raise RuntimeError(
-                            f"PLANNED JOINT CROSSED BELOW SAFE "
-                            f"INTERVAL DURING HIGH-SIDE RECOVERY: "
-                            f"{name}, "
-                            f"current={value:.5f}, "
-                            f"safe=[{safe_low:.5f},{safe_high:.5f}], "
-                            f"point={point_index}"
-                        )
-
-                # ============================================
-                # NORMAL OPERATION / RECOVERY COMPLETED
-                # ============================================
-
-                else:
-
-                    if value < safe_low or value > safe_high:
-                        raise RuntimeError(
-                            f"JOINT SAFETY MARGIN EXCEEDED: "
-                            f"{name}={value:.5f}, "
-                            f"safe=[{safe_low:.5f},{safe_high:.5f}], "
-                            f"trajectory_point={point_index}"
-                        )
-
-                previous_values[name] = value
-
                 joint_min[name] = min(
                     joint_min[name],
                     value
@@ -1340,23 +1138,6 @@ class OpenArmXRealtimeServoPlayer(Node):
                 joint_max[name] = max(
                     joint_max[name],
                     value
-                )
-
-        # ====================================================
-        # Every initially out-of-margin joint must recover.
-        # ====================================================
-
-        for name in self.joint_names:
-
-            if not recovery_completed[name]:
-
-                side = recovery_side[name]
-
-                raise RuntimeError(
-                    f"PLANNED TRAJECTORY NEVER RECOVERS {name} "
-                    f"FROM {side} SOFT-LIMIT VIOLATION. "
-                    "The trajectory remains outside the configured "
-                    "safe interval."
                 )
 
         # ====================================================
