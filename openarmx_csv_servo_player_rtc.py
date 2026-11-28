@@ -79,8 +79,9 @@ from sensor_msgs.msg import JointState
 from std_msgs.msg import Int8
 from std_srvs.srv import Trigger
 
-from moveit_msgs.srv import GetCartesianPath
-from moveit_msgs.action import ExecuteTrajectory
+from moveit_msgs.srv import GetCartesianPath, GetPositionIK
+from moveit_msgs.action import ExecuteTrajectory, MoveGroup
+from moveit_msgs.msg import Constraints, JointConstraint, MoveItErrorCodes
 
 
 # ============================================================
@@ -89,6 +90,17 @@ from moveit_msgs.action import ExecuteTrajectory
 
 # Soft safety margin from each physical joint limit.
 JOINT_SAFETY_MARGIN = 0.0001
+
+# Extra operational clearance for the two joints that approached their
+# physical limits. These values do NOT change the URDF/hard joint limits.
+RECONFIGURE_JOINT4_SAFE = (0.15, 1.65)
+RECONFIGURE_JOINT5_SAFE = (-1.35, 1.35)
+RECONFIGURE_IK_ATTEMPTS = 24
+RECONFIGURE_IK_TIMEOUT = 0.25
+RECONFIGURE_PLAN_TIME = 8.0
+RECONFIGURE_JOINT_TOLERANCE = 0.015
+RECONFIGURE_TCP_POSITION_TOLERANCE = 0.002
+RECONFIGURE_TCP_ORIENTATION_TOLERANCE = math.radians(1.0)
 
 # Runtime safety comparison tolerance.
 JOINT_SAFETY_EPSILON = 0.0001
@@ -475,6 +487,11 @@ class OpenArmXRealtimeServoPlayer(Node):
         self.cartesian_client = self.create_client(
             GetCartesianPath,
             CARTESIAN_SERVICE
+        )
+
+        self.ik_client = self.create_client(GetPositionIK, "/compute_ik")
+        self.move_group_client = ActionClient(
+            self, MoveGroup, "/move_action"
         )
 
         self.execute_client = ActionClient(
@@ -1547,6 +1564,244 @@ class OpenArmXRealtimeServoPlayer(Node):
         )
 
         return response.solution
+
+
+    # ========================================================
+    # First-point redundant-joint reconfiguration
+    # ========================================================
+
+    def _needs_joint_reconfiguration(self, positions):
+        j4 = positions["openarmx_left_joint4"]
+        j5 = positions["openarmx_left_joint5"]
+        return not (
+            RECONFIGURE_JOINT4_SAFE[0] <= j4 <= RECONFIGURE_JOINT4_SAFE[1]
+            and RECONFIGURE_JOINT5_SAFE[0] <= j5 <= RECONFIGURE_JOINT5_SAFE[1]
+        )
+
+    def _ik_seed_state(self, snapshot, seed):
+        state = copy.deepcopy(snapshot)
+        indices = {name: i for i, name in enumerate(state.name)}
+        for name in self.joint_names:
+            if name not in indices:
+                raise RuntimeError(f"IK seed missing joint {name}")
+            state.position[indices[name]] = float(seed[name])
+        return state
+
+    def _ik_seeds(self, current):
+        # Seed variations encourage the redundant 7-DOF IK solver to find
+        # another elbow/wrist configuration without changing the TCP target.
+        offsets = [
+            (0, 0, 0, -.20, 0, 0, 0),
+            (.35, 0, 0, -.20, 0, 0, 0),
+            (-.35, 0, 0, -.20, 0, 0, 0),
+            (0, .35, 0, -.20, 0, 0, 0),
+            (0, -.35, 0, -.20, 0, 0, 0),
+            (0, 0, .35, -.20, 0, 0, 0),
+            (0, 0, -.35, -.20, 0, 0, 0),
+            (.25, .25, -.25, -.30, .25, 0, -.25),
+            (-.25, -.25, .25, -.30, -.25, 0, .25),
+            (.50, -.25, .25, -.35, .25, 0, .25),
+            (-.50, .25, -.25, -.35, -.25, 0, -.25),
+            (0, 0, 0, -.45, .35, 0, 0),
+            (0, 0, 0, -.45, -.35, 0, 0),
+            (0, 0, 0, -.30, 0, .20, .35),
+            (0, 0, 0, -.30, 0, -.20, -.35),
+            (.20, -.20, .20, -.30, .20, .15, -.20),
+            (-.20, .20, -.20, -.30, -.20, -.15, .20),
+            (.35, .20, -.20, -.30, .20, -.15, .15),
+            (-.35, -.20, .20, -.30, -.20, .15, -.15),
+            (.15, .35, .15, -.30, -.35, .10, .25),
+            (-.15, -.35, -.15, -.30, .35, -.10, -.25),
+            (.40, 0, -.30, -.30, .30, 0, -.20),
+            (-.40, 0, .30, -.30, -.30, 0, .20),
+            (0, .40, .30, -.30, -.30, .10, 0),
+        ]
+        result = []
+        for delta in offsets[:RECONFIGURE_IK_ATTEMPTS]:
+            seed = {}
+            for i, name in enumerate(self.joint_names):
+                low, high = self.joint_limits[name]
+                seed[name] = clamp(current[name] + delta[i], low + .02, high - .02)
+            result.append(seed)
+        return result
+
+    def _safe_reconfiguration_solution(self, positions):
+        for name in self.joint_names:
+            low, high = self.joint_limits[name]
+            if not (low + self.joint_limit_margin <= positions[name] <=
+                    high - self.joint_limit_margin):
+                return False
+        return (
+            RECONFIGURE_JOINT4_SAFE[0] <= positions["openarmx_left_joint4"]
+            <= RECONFIGURE_JOINT4_SAFE[1]
+            and RECONFIGURE_JOINT5_SAFE[0] <= positions["openarmx_left_joint5"]
+            <= RECONFIGURE_JOINT5_SAFE[1]
+        )
+
+    def _find_safe_ik(self, target_pose, current):
+        if not self.ik_client.wait_for_service(timeout_sec=5.0):
+            raise RuntimeError("/compute_ik service unavailable")
+        snapshot = copy.deepcopy(self.joint_state)
+        pose = self.pose_to_msg(target_pose)
+        pose.header.frame_id = self.base_frame
+        pose.header.stamp = self.get_clock().now().to_msg()
+        solutions = []
+
+        for attempt, seed in enumerate(self._ik_seeds(current), 1):
+            request = GetPositionIK.Request()
+            ik = request.ik_request
+            ik.group_name = self.group_name
+            ik.robot_state.joint_state = self._ik_seed_state(snapshot, seed)
+            ik.robot_state.is_diff = False
+            ik.ik_link_name = self.tcp_link
+            ik.pose_stamped = pose
+            ik.avoid_collisions = True
+            ik.attempts = 1
+            ik.timeout.sec = 0
+            ik.timeout.nanosec = int(RECONFIGURE_IK_TIMEOUT * 1e9)
+
+            response = self.wait_future(
+                self.ik_client.call_async(request), 3.0, f"IK attempt {attempt}"
+            )
+            if response.error_code.val != MoveItErrorCodes.SUCCESS:
+                continue
+
+            joint_state = response.solution.joint_state
+            values = dict(zip(joint_state.name, joint_state.position))
+            if any(name not in values for name in self.joint_names):
+                continue
+            candidate = {name: float(values[name]) for name in self.joint_names}
+            if not all(math.isfinite(v) for v in candidate.values()):
+                continue
+            if self._safe_reconfiguration_solution(candidate):
+                cost = sum(
+                    (candidate[name] - current[name]) ** 2
+                    for name in self.joint_names
+                )
+                solutions.append((cost, candidate))
+
+        if not solutions:
+            raise RuntimeError(
+                "No collision-free IK solution satisfies the requested "
+                f"joint4 {RECONFIGURE_JOINT4_SAFE} and joint5 "
+                f"{RECONFIGURE_JOINT5_SAFE} safety intervals. Servo will not start."
+            )
+        solutions.sort(key=lambda item: item[0])
+        chosen = solutions[0][1]
+        self.get_logger().info(
+            "Alternative IK found: " + ", ".join(
+                f"j{i + 1}={chosen[name]:.4f}"
+                for i, name in enumerate(self.joint_names)
+            )
+        )
+        return chosen
+
+    def _plan_safe_joint_configuration(self, target):
+        if not self.move_group_client.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("/move_action MoveGroup server unavailable")
+
+        start_positions = self.check_joint_state()
+        goal = MoveGroup.Goal()
+        request = goal.request
+        request.group_name = self.group_name
+        request.start_state.joint_state = copy.deepcopy(self.joint_state)
+        request.start_state.is_diff = False
+        request.allowed_planning_time = RECONFIGURE_PLAN_TIME
+        request.num_planning_attempts = 5
+        request.max_velocity_scaling_factor = 0.10
+        request.max_acceleration_scaling_factor = 0.10
+
+        constraints = Constraints()
+        constraints.name = "first_point_safe_redundant_configuration"
+        for name in self.joint_names:
+            item = JointConstraint()
+            item.joint_name = name
+            item.position = float(target[name])
+            item.tolerance_above = RECONFIGURE_JOINT_TOLERANCE
+            item.tolerance_below = RECONFIGURE_JOINT_TOLERANCE
+            item.weight = 1.0
+            constraints.joint_constraints.append(item)
+        request.goal_constraints = [constraints]
+        goal.planning_options.plan_only = True
+        goal.planning_options.replan = False
+
+        handle = self.wait_future(
+            self.move_group_client.send_goal_async(goal),
+            10.0, "MoveGroup safe-posture planning goal"
+        )
+        if handle is None or not handle.accepted:
+            raise RuntimeError("MoveGroup rejected safe-posture planning")
+        result = self.wait_future(
+            handle.get_result_async(),
+            RECONFIGURE_PLAN_TIME + 15.0,
+            "MoveGroup safe-posture planning result"
+        ).result
+        if result.error_code.val != MoveItErrorCodes.SUCCESS:
+            raise RuntimeError(
+                f"MoveGroup could not plan safe posture: "
+                f"error_code={result.error_code.val}"
+            )
+        trajectory = result.planned_trajectory
+        if not trajectory.joint_trajectory.points:
+            raise RuntimeError("MoveGroup returned an empty joint trajectory")
+        self.validate_trajectory(trajectory, start_positions)
+        return trajectory
+
+    def reconfigure_first_point_joints(self, group_id, target_pose):
+        if not self.execute_enabled:
+            self.get_logger().info(
+                "DRY RUN: first-point joint reconfiguration not executed"
+            )
+            return
+
+        current = self.check_joint_state()
+        if not self._needs_joint_reconfiguration(current):
+            self.get_logger().info(
+                "First-point joint4/joint5 safety intervals already satisfied"
+            )
+            return
+
+        actual_pose = self.get_tcp_pose()
+        pe, oe, _, _ = pose_errors(target_pose, actual_pose)
+        if pe > self.position_tolerance or oe > self.orientation_tolerance:
+            raise RuntimeError(
+                "Cannot reconfigure redundant joints: first CSV TCP target "
+                f"not acquired (position={pe * 1000:.2f} mm, "
+                f"orientation={math.degrees(oe):.2f} deg)"
+            )
+
+        self.get_logger().warning(
+            f"GROUP {group_id}: joint4/joint5 near limit. Searching "
+            "alternative IK while preserving the first-point TCP pose."
+        )
+        candidate = self._find_safe_ik(target_pose, current)
+        trajectory = self._plan_safe_joint_configuration(candidate)
+
+        self.get_logger().info(
+            f"GROUP {group_id}: executing collision-checked joint reconfiguration"
+        )
+        self.execute_moveit_trajectory(trajectory)
+
+        measured = self.check_joint_state()
+        actual_pose = self.get_tcp_pose()
+        pe, oe, _, _ = pose_errors(target_pose, actual_pose)
+        if not self._safe_reconfiguration_solution(measured):
+            raise RuntimeError(
+                "Post-reconfiguration joint4/joint5 safety verification failed. "
+                "Servo will not start."
+            )
+        if (pe > RECONFIGURE_TCP_POSITION_TOLERANCE or
+                oe > RECONFIGURE_TCP_ORIENTATION_TOLERANCE):
+            raise RuntimeError(
+                "Post-reconfiguration TCP pose changed beyond tolerance "
+                f"({pe * 1000:.2f} mm, {math.degrees(oe):.2f} deg). "
+                "Servo will not start."
+            )
+        self.get_logger().info(
+            f"GROUP {group_id}: safe joint posture verified; "
+            f"TCP error={pe * 1000:.2f} mm, "
+            f"{math.degrees(oe):.2f} deg"
+        )
 
     # ========================================================
     # MoveIt trajectory execution
@@ -2806,7 +3061,18 @@ class OpenArmXRealtimeServoPlayer(Node):
                 )
 
             # ------------------------------------------------
-            # STEP D: Servo initial correction + RTC tracking
+            # STEP D: Reconfigure redundant joints if joint4/joint5
+            # are too close to their physical limits. TCP pose is
+            # held at the first CSV waypoint and re-verified.
+            # ------------------------------------------------
+
+            self.reconfigure_first_point_joints(
+                group_id,
+                first_target
+            )
+
+            # ------------------------------------------------
+            # STEP E: Servo initial correction + RTC tracking
             # ------------------------------------------------
 
             # track_group_realtime() performs the following
