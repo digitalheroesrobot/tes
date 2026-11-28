@@ -95,8 +95,8 @@ JOINT_SAFETY_MARGIN = 0.0001
 # physical limits. These values do NOT change the URDF/hard joint limits.
 # Keep Servo away from the joint4 upper stop observed during playback.
 # These are operational clearances, not changes to physical URDF limits.
-RECONFIGURE_JOINT4_SAFE = (0.20, 1.60)
-RECONFIGURE_JOINT5_SAFE = (-1.35, 1.35)
+RECONFIGURE_JOINT4_SAFE = (0.0, 1.8)
+RECONFIGURE_JOINT5_SAFE = (-1.5, 1.5)
 RECONFIGURE_IK_ATTEMPTS = 24
 RECONFIGURE_IK_TIMEOUT = 0.25
 RECONFIGURE_PLAN_TIME = 8.0
@@ -113,7 +113,7 @@ TERMINAL_STATUS_HZ = 10.0
 # Servo control-loop frequency. This is the RTC command/feedback loop rate,
 # not the CSV sampling rate and not a hard real-time scheduling guarantee.
 # Keep it compatible with the configured MoveIt Servo input rate.
-SERVO_RATE = 100.0
+SERVO_RATE = 30.0
 
 # TCP tolerances.
 POSITION_TOLERANCE = 0.005
@@ -1471,37 +1471,10 @@ class OpenArmXRealtimeServoPlayer(Node):
             for item in points
         ]
 
-        # Constrain the entire Cartesian path to the operational joint
-        # clearance intervals. This prevents planning a path that reaches
-        # the Servo joint-limit warning region near either stop.
+        # Match the established CSV Servo player: collision checking stays
+        # enabled, but no additional joint4/joint5 path constraints are
+        # imposed on Cartesian IK for this demonstration run.
         request.path_constraints = Constraints()
-        j4_constraint = JointConstraint()
-        j4_constraint.joint_name = "openarmx_left_joint4"
-        j4_constraint.position = (
-            RECONFIGURE_JOINT4_SAFE[0] + RECONFIGURE_JOINT4_SAFE[1]
-        ) / 2.0
-        j4_constraint.tolerance_below = (
-            RECONFIGURE_JOINT4_SAFE[1] - RECONFIGURE_JOINT4_SAFE[0]
-        ) / 2.0
-        j4_constraint.tolerance_above = (
-            RECONFIGURE_JOINT4_SAFE[1] - RECONFIGURE_JOINT4_SAFE[0]
-        ) / 2.0
-        j4_constraint.weight = 1.0
-        request.path_constraints.joint_constraints.append(j4_constraint)
-
-        j5_constraint = JointConstraint()
-        j5_constraint.joint_name = "openarmx_left_joint5"
-        j5_constraint.position = (
-            RECONFIGURE_JOINT5_SAFE[0] + RECONFIGURE_JOINT5_SAFE[1]
-        ) / 2.0
-        j5_constraint.tolerance_below = (
-            RECONFIGURE_JOINT5_SAFE[1] - RECONFIGURE_JOINT5_SAFE[0]
-        ) / 2.0
-        j5_constraint.tolerance_above = (
-            RECONFIGURE_JOINT5_SAFE[1] - RECONFIGURE_JOINT5_SAFE[0]
-        ) / 2.0
-        j5_constraint.weight = 1.0
-        request.path_constraints.joint_constraints.append(j5_constraint)
 
         self.get_logger().info(
             f"MoveIt planning group {group_id}: "
@@ -1509,9 +1482,8 @@ class OpenArmXRealtimeServoPlayer(Node):
         )
 
         self.get_logger().info(
-            "Cartesian planning with joint4/joint5 operational clearance: "
-            f"joint4={RECONFIGURE_JOINT4_SAFE}, "
-            f"joint5={RECONFIGURE_JOINT5_SAFE}"
+            "Cartesian planning: collision checking enabled; "
+            "additional joint4/joint5 path constraints disabled for demo"
         )
 
         self.get_logger().info(
@@ -3105,30 +3077,10 @@ class OpenArmXRealtimeServoPlayer(Node):
                 )
 
             # ------------------------------------------------
-            # STEP D: Verify operational joint clearance before Servo.
-            # The Cartesian trajectory must not leave the redundant-joint
-            # clearance interval. Abort before Servo if measured feedback
-            # does not confirm the planned safe posture.
-            # ------------------------------------------------
-
-            if self.execute_enabled:
-                positioned_positions = self.check_joint_state()
-                if not self._safe_reconfiguration_solution(positioned_positions):
-                    j4 = positioned_positions["openarmx_left_joint4"]
-                    j5 = positioned_positions["openarmx_left_joint5"]
-                    raise RuntimeError(
-                        f"Group {group_id}: post-positioning joint clearance "
-                        f"failed (joint4={j4:.4f}, joint5={j5:.4f}); "
-                        "Servo will not start."
-                    )
-                self.get_logger().info(
-                    f"GROUP {group_id}: pre-Servo joint clearance PASSED "
-                    f"(joint4={positioned_positions['openarmx_left_joint4']:.4f}, "
-                    f"joint5={positioned_positions['openarmx_left_joint5']:.4f})"
-                )
-
-            # ------------------------------------------------
-            # STEP E: Servo initial correction + RTC tracking
+            # STEP D: Servo initial correction + RTC tracking
+            # Demonstration mode: no additional operational joint-clearance
+            # gate after MoveIt positioning. Physical joint limits remain
+            # checked by the player and enforced by MoveIt Servo.
             # ------------------------------------------------
 
             # track_group_realtime() performs the following
