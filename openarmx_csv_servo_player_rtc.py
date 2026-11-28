@@ -908,16 +908,11 @@ class OpenArmXRealtimeServoPlayer(Node):
 
     def validate_trajectory(self, robot_trajectory, start_positions):
         """
-        Strictly validate MoveIt output.
+        Validate MoveIt output against structural and hard limits.
 
-        Exception:
-        A joint that is already outside its soft interval at
-        the measured start state may have an initial trajectory
-        prefix moving inward toward the safe interval.
-
-        It may not move farther outward, may not cross the
-        opposite safe boundary, and must enter the safe interval
-        before the trajectory ends.
+        Soft joint margins remain available for diagnostics, but
+        they do not reject a trajectory. Physical joint limits,
+        finite values, joint names, and timing are still enforced.
         """
         trajectory = robot_trajectory.joint_trajectory
         names = list(trajectory.joint_names)
