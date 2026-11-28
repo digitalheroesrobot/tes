@@ -1585,12 +1585,40 @@ class OpenArmXRealtimeServoPlayer(Node):
                     "MoveIt returned no execution result"
                 )
 
-            error_code = wrapped_result.result.error_code.val
+            # Report both the ROS action terminal status and the
+            # MoveIt result. They are separate fields and must not be
+            # conflated when diagnosing controller execution failures.
+            action_status = getattr(wrapped_result, "status", None)
+            moveit_result = getattr(wrapped_result, "result", None)
+            error_code_msg = getattr(moveit_result, "error_code", None)
+            error_code = getattr(error_code_msg, "val", None)
+            error_string = getattr(moveit_result, "error_string", "")
 
-            if error_code != 1:
+            self.get_logger().info(
+                "========== EXECUTE_TRAJECTORY RESULT =========="
+            )
+            self.get_logger().info(
+                f"ROS action terminal status: {action_status}"
+            )
+            self.get_logger().info(
+                f"MoveIt error_code.val: {error_code}"
+            )
+            if error_string:
+                self.get_logger().info(
+                    f"MoveIt error_string: {error_string}"
+                )
+            self.get_logger().info(
+                "================================================"
+            )
+
+            # A successful ROS action status alone is not sufficient:
+            # MoveIt must also explicitly report SUCCESS (1).
+            if action_status != 4 or error_code != 1:
                 raise RuntimeError(
-                    f"MoveIt trajectory execution failed: "
-                    f"error_code={error_code}"
+                    "MoveIt trajectory execution failed: "
+                    f"action_status={action_status}, "
+                    f"error_code={error_code}, "
+                    f"error_string={error_string!r}"
                 )
 
             # Final measured-state safety check.
