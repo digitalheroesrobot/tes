@@ -52,9 +52,7 @@ it corrects the first-point TCP error and tracks the rest of the CSV group.
 MoveIt trajectory execution and Servo tracking are sequential and must
 never run simultaneously.
 
-The RTC loop is a best-effort ROS 2 user-space loop, not hard real-time.
-
-This is a best-effort ROS 2 user-space control loop,
+The RTC loop is a best-effort ROS 2 user-space control loop,
 not a hard real-time controller.
 """
 
@@ -98,9 +96,9 @@ JOINT_SAFETY_EPSILON = 0.0001
 # Terminal diagnostic output frequency.
 TERMINAL_STATUS_HZ = 10.0
 
-# Servo control frequency. Keep aligned with the configured MoveIt Servo
-# command/input rate on the robot. This is the RTC loop rate, not a claim
-# of hard real-time scheduling.
+# Servo control-loop frequency. This is the RTC command/feedback loop rate,
+# not the CSV sampling rate and not a hard real-time scheduling guarantee.
+# Keep it compatible with the configured MoveIt Servo input rate.
 SERVO_RATE = 100.0
 
 # TCP tolerances.
@@ -2447,9 +2445,12 @@ class OpenArmXRealtimeServoPlayer(Node):
             while rclpy.ok():
                 now = time.monotonic()
 
+                # Use measured wall time for CSV reference progression.
+                # Cap long scheduler/ROS callback stalls so a delayed loop
+                # cannot skip a large section of the recorded trajectory.
                 dt = now - previous_wall_time
                 previous_wall_time = now
-                dt = clamp(dt, 0.001, 0.1)
+                dt = clamp(dt, 0.001, 0.05)
 
                 elapsed_wall = now - start_wall_time
 
@@ -2511,9 +2512,11 @@ class OpenArmXRealtimeServoPlayer(Node):
                     command_q
                 )
 
+                # When time_scale is zero, the CSV reference pauses while
+                # P feedback remains active to recover tracking error.
                 virtual_time += dt * time_scale
                 virtual_time = min(
-                    virtual_time,
+                    max(0.0, virtual_time),
                     trajectory_duration
                 )
 
