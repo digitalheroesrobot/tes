@@ -1246,18 +1246,26 @@ class OpenArmXCSVCircle(Node):
                     cancel_response = cancel_future.result()
                     if not cancel_response.goals_canceling:
                         self.get_logger().error(
-                            "MoveIt did not confirm trajectory cancellation"
+                            "MoveIt has not acknowledged cancellation yet; retrying"
                         )
-                    else:
-                        self.get_logger().warning(
-                            "MoveIt accepted trajectory cancellation; waiting for controller stop"
-                        )
+                        # Keep the player alive and retry. Never exit while the
+                        # controller may still be following the active trajectory.
+                        self.spin_wait(0.1)
+                        continue
+
+                    self.get_logger().warning(
+                        "MoveIt accepted trajectory cancellation; waiting for controller stop"
+                    )
                     cancel_requested = True
                     result_start = time.monotonic()
 
-                if time.monotonic() - result_start > (20.0 if cancel_requested else 120.0):
+                # Before cancellation, bound a normally executing trajectory.
+                # After cancellation is accepted, keep waiting for the action
+                # result rather than killing this client while the controller
+                # may still be decelerating/stopping.
+                if not cancel_requested and time.monotonic() - result_start > 120.0:
                     raise RuntimeError(
-                        "Timeout waiting for MoveIt execution/cancellation result"
+                        "Timeout waiting for MoveIt execution result"
                     )
 
                 rclpy.spin_once(self, timeout_sec=0.02)
