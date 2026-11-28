@@ -116,8 +116,8 @@ TERMINAL_STATUS_HZ = 10.0
 SERVO_RATE = 30.0
 
 # TCP tolerances.
-POSITION_TOLERANCE = 0.005
-ORIENTATION_TOLERANCE = math.radians(3.0)
+POSITION_TOLERANCE = 0.001
+ORIENTATION_TOLERANCE = math.radians(1.0)
 
 # P feedback gains.
 SERVO_LINEAR_GAIN = 0.8
@@ -145,6 +145,13 @@ STOP_POSITION_ERROR = 0.030
 
 SLOW_ORIENTATION_ERROR = math.radians(5.0)
 STOP_ORIENTATION_ERROR = math.radians(10.0)
+
+# Begin smoothly reducing CSV reference speed before reaching the strict
+# TCP tracking tolerances. At the tolerance boundary, reference progression
+# reaches zero while Servo feedback continues correcting the measured pose.
+TRACKING_RAMP_START_POSITION = 0.00025
+TRACKING_RAMP_START_ORIENTATION = math.radians(0.25)
+REFERENCE_SCALE_SLEW_RATE = 20.0
 
 # Execution timeouts.
 MAX_GROUP_EXECUTION_TIME = 600.0
@@ -416,6 +423,7 @@ class OpenArmXRealtimeServoPlayer(Node):
 
         self.servo_rate = SERVO_RATE
         self.status_period = 1.0 / TERMINAL_STATUS_HZ
+        self.reference_time_scale = 1.0
 
         self.servo_linear_gain = SERVO_LINEAR_GAIN
         self.servo_angular_gain = SERVO_ANGULAR_GAIN
@@ -2494,23 +2502,58 @@ class OpenArmXRealtimeServoPlayer(Node):
     def calculate_time_scale(
         self,
         position_error,
-        orientation_error
+        orientation_error,
+        dt
     ):
         """
-        Pause CSV reference progression whenever TCP tracking error is
-        outside the configured endpoint tolerance.
+        Smoothly adapt CSV reference progression to measured TCP error.
 
-        While paused, the caller scales feedforward to zero, so the Servo
-        command consists of P feedback only. Resume the CSV clock only
-        after both position and orientation errors are back within tolerance.
+        The reference runs at full speed while both errors are below their
+        ramp-start thresholds. A cubic smoothstep reduces progression to
+        zero exactly at the strict position/orientation tolerance boundary.
+        Servo P feedback remains active while the reference is slowed or
+        paused, so the robot corrects tracking error without a stop/start
+        discontinuity in the reference clock.
         """
-        if (
-            position_error > self.position_tolerance
-            or orientation_error > self.orientation_tolerance
-        ):
-            return 0.0
+        position_ratio = clamp(
+            (position_error - TRACKING_RAMP_START_POSITION)
+            / max(
+                self.position_tolerance - TRACKING_RAMP_START_POSITION,
+                1e-9
+            ),
+            0.0,
+            1.0
+        )
+        orientation_ratio = clamp(
+            (orientation_error - TRACKING_RAMP_START_ORIENTATION)
+            / max(
+                self.orientation_tolerance - TRACKING_RAMP_START_ORIENTATION,
+                1e-9
+            ),
+            0.0,
+            1.0
+        )
 
-        return 1.0
+        severity = max(position_ratio, orientation_ratio)
+        smoothstep = severity * severity * (3.0 - 2.0 * severity)
+        target_scale = 1.0 - smoothstep
+
+        # Slew-limit the reference scale to avoid abrupt changes in
+        # feedforward velocity when feedback noise changes the error.
+        dt = clamp(dt, 0.0, 0.05)
+        maximum_change = REFERENCE_SCALE_SLEW_RATE * dt
+        scale_delta = clamp(
+            target_scale - self.reference_time_scale,
+            -maximum_change,
+            maximum_change
+        )
+        self.reference_time_scale = clamp(
+            self.reference_time_scale + scale_delta,
+            0.0,
+            1.0
+        )
+
+        return self.reference_time_scale
 
     # ========================================================
     # Real-time Servo tracking
@@ -2637,7 +2680,7 @@ class OpenArmXRealtimeServoPlayer(Node):
                     actual_pose
                 )
 
-                time_scale = self.calculate_time_scale(pe, oe)
+                time_scale = self.calculate_time_scale(pe, oe, dt)
 
                 # While the CSV clock is paused, monitor a normalized
                 # combined position/orientation error. Reset this monitor
