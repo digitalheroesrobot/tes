@@ -1218,6 +1218,40 @@ class OpenArmXCSVCircle(Node):
                 )
 
     # ========================================================
+    # TCP pose diagnostics
+    # ========================================================
+
+    def log_tcp_pose(self, label, pose):
+        self.get_logger().info(
+            f"{label} [frame={self.base_frame}, tcp={self.tcp_link}]:\n"
+            f"  Position [m]: "
+            f"X={pose[0]:+.6f}, Y={pose[1]:+.6f}, Z={pose[2]:+.6f}\n"
+            f"  Orientation [quaternion]: "
+            f"qx={pose[3]:+.6f}, qy={pose[4]:+.6f}, "
+            f"qz={pose[5]:+.6f}, qw={pose[6]:+.6f}"
+        )
+
+    def log_pose_comparison(self, label, target_pose, actual_pose):
+        position_error, orientation_error, position_vector, rotation_vector = (
+            pose_errors(target_pose, actual_pose)
+        )
+
+        self.get_logger().info(
+            f"{label}:\n"
+            f"  Position error [mm]: "
+            f"X={position_vector[0] * 1000:+.3f}, "
+            f"Y={position_vector[1] * 1000:+.3f}, "
+            f"Z={position_vector[2] * 1000:+.3f}\n"
+            f"  Position error norm: {position_error * 1000:.3f} mm\n"
+            f"  Orientation error vector [deg]: "
+            f"X={math.degrees(rotation_vector[0]):+.4f}, "
+            f"Y={math.degrees(rotation_vector[1]):+.4f}, "
+            f"Z={math.degrees(rotation_vector[2]):+.4f}\n"
+            f"  Orientation error norm: "
+            f"{math.degrees(orientation_error):.4f} deg"
+        )
+
+    # ========================================================
     # Waypoint processing
     # ========================================================
 
@@ -1236,13 +1270,25 @@ class OpenArmXCSVCircle(Node):
         target_start = waypoints[0]["pose"]
         target_end = waypoints[-1]["pose"]
 
-        actual = self.get_tcp_pose()
-        pe, oe, _, _ = pose_errors(target_start, actual)
+        self.log_tcp_pose(
+            f"GROUP {group_id} TARGET START",
+            target_start
+        )
+        self.log_tcp_pose(
+            f"GROUP {group_id} TARGET END",
+            target_end
+        )
 
-        self.get_logger().info(
-            f"Start-point offset: "
-            f"{pe * 1000:.2f} mm, "
-            f"{math.degrees(oe):.2f} deg"
+        actual = self.get_tcp_pose()
+        self.log_tcp_pose(
+            f"GROUP {group_id} TCP BEFORE PLANNING",
+            actual
+        )
+        self.log_pose_comparison(
+            f"GROUP {group_id} START OFFSET "
+            "(actual before planning vs target start)",
+            target_start,
+            actual
         )
 
         # Smooth only the interior samples, preserving stroke endpoints.
@@ -1262,6 +1308,20 @@ class OpenArmXCSVCircle(Node):
         if not self.execute_enabled:
             return
 
+        # Capture the real TCP pose immediately after MoveIt finishes,
+        # before Servo correction changes the endpoint pose.
+        arrived_pose = self.get_tcp_pose()
+        self.log_tcp_pose(
+            f"GROUP {group_id} ARRIVED AFTER MOVEIT (BEFORE CORRECTION)",
+            arrived_pose
+        )
+        self.log_pose_comparison(
+            f"GROUP {group_id} MOVEIT ARRIVAL ERROR "
+            "(actual vs target end)",
+            target_end,
+            arrived_pose
+        )
+
         # Servo is used only to trim the endpoint error after
         # the continuous drawing stroke, not at every CSV point.
         corrected = self.servo_correct(target_end)
@@ -1271,14 +1331,26 @@ class OpenArmXCSVCircle(Node):
                 f"Servo endpoint correction failed for group {group_id}"
             )
 
+        # Read TCP feedback again after Servo has stopped.
         final_pose = self.get_tcp_pose()
-        pe, oe, _, _ = pose_errors(target_end, final_pose)
-
-        self.get_logger().info(
-            f"Group {group_id} endpoint error: "
-            f"{pe * 1000:.2f} mm, "
-            f"{math.degrees(oe):.2f} deg"
+        self.log_tcp_pose(
+            f"GROUP {group_id} FINAL TCP AFTER SERVO CORRECTION",
+            final_pose
         )
+        self.log_pose_comparison(
+            f"GROUP {group_id} FINAL CORRECTED ERROR "
+            "(actual vs target end)",
+            target_end,
+            final_pose
+        )
+        self.log_pose_comparison(
+            f"GROUP {group_id} SERVO CORRECTION DISPLACEMENT "
+            "(final pose vs pre-correction arrival)",
+            arrived_pose,
+            final_pose
+        )
+
+        pe, oe, _, _ = pose_errors(target_end, final_pose)
 
         if (
             pe > self.position_tolerance
