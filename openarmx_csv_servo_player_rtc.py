@@ -1673,7 +1673,6 @@ class OpenArmXRealtimeServoPlayer(Node):
             ik.ik_link_name = self.tcp_link
             ik.pose_stamped = pose
             ik.avoid_collisions = True
-            ik.attempts = 1
             ik.timeout.sec = 0
             ik.timeout.nanosec = int(RECONFIGURE_IK_TIMEOUT * 1e9)
 
