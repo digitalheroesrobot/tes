@@ -221,16 +221,16 @@ class OpenArmXCSVCircle(Node):
         # Cartesian planning
         self.cartesian_max_step = 0.0025
         self.cartesian_min_fraction = 0.999
-        # Fast drawing speed with a more conservative acceleration ramp.
-        # Use the full MoveIt scaling range; actual speed remains
+        # Fast drawing: request full MoveIt velocity and acceleration scaling.
+        # Actual speed remains
         # bounded by the robot/controller limits and collision checking.
         self.cartesian_velocity_scale = 1.00
         self.cartesian_acceleration_scale = 1.00
 
         # Lightly smooth interior samples to reduce small direction changes.
         # Endpoints are preserved and position correction is capped at 2 mm.
-        self.path_smoothing_strength = 0.35
-        self.path_smoothing_max_offset = 0.002
+        self.path_smoothing_strength = 0.50
+        self.path_smoothing_max_offset = 0.004
         self.max_csv_jump = 0.50
 
         # Servo
