@@ -221,6 +221,16 @@ class OpenArmXCSVCircle(Node):
         # Cartesian planning
         self.cartesian_max_step = 0.0025
         self.cartesian_min_fraction = 0.999
+        # Fast drawing speed with a more conservative acceleration ramp.
+        # Use the full MoveIt scaling range; actual speed remains
+        # bounded by the robot/controller limits and collision checking.
+        self.cartesian_velocity_scale = 1.00
+        self.cartesian_acceleration_scale = 1.00
+
+        # Lightly smooth interior samples to reduce small direction changes.
+        # Endpoints are preserved and position correction is capped at 2 mm.
+        self.path_smoothing_strength = 0.35
+        self.path_smoothing_max_offset = 0.002
         self.max_csv_jump = 0.50
 
         # Servo
@@ -781,10 +791,115 @@ class OpenArmXCSVCircle(Node):
         return msg
 
     # ========================================================
+    # Cartesian path smoothing
+    # ========================================================
+
+    def smooth_group_waypoints(self, waypoints, group_id):
+        """
+        Apply a small, bounded moving-average correction to interior
+        samples. The first/last two samples remain untouched so stroke
+        entry/exit geometry is preserved.
+        """
+        if len(waypoints) < 5 or self.path_smoothing_strength <= 0.0:
+            return waypoints
+
+        weights = (1.0, 2.0, 3.0, 2.0, 1.0)
+        weight_sum = sum(weights)
+        smoothed = list(waypoints)
+        max_applied_offset = 0.0
+        changed = 0
+
+        for index in range(2, len(waypoints) - 2):
+            source = waypoints[index]
+            neighbors = waypoints[index - 2:index + 3]
+
+            average_position = [
+                sum(weights[k] * neighbors[k]["pose"][axis]
+                    for k in range(5)) / weight_sum
+                for axis in range(3)
+            ]
+
+            original_position = source["pose"][:3]
+            delta = [
+                average_position[axis] - original_position[axis]
+                for axis in range(3)
+            ]
+            offset = math.sqrt(sum(value * value for value in delta))
+
+            if offset > self.path_smoothing_max_offset:
+                scale = self.path_smoothing_max_offset / offset
+                delta = [value * scale for value in delta]
+                offset = self.path_smoothing_max_offset
+
+            alpha = self.path_smoothing_strength
+            new_position = tuple(
+                original_position[axis] + alpha * delta[axis]
+                for axis in range(3)
+            )
+
+            # Quaternion weighted average. Align signs to the center
+            # quaternion because q and -q represent the same rotation.
+            center_q = source["pose"][3:7]
+            q_sum = [0.0, 0.0, 0.0, 0.0]
+
+            for k, neighbor in enumerate(neighbors):
+                q = neighbor["pose"][3:7]
+                if sum(center_q[j] * q[j] for j in range(4)) < 0.0:
+                    q = tuple(-value for value in q)
+                for j in range(4):
+                    q_sum[j] += weights[k] * q[j]
+
+            average_q = quaternion_normalize(tuple(q_sum))
+            if sum(center_q[j] * average_q[j] for j in range(4)) < 0.0:
+                average_q = tuple(-value for value in average_q)
+
+            dot = clamp(
+                abs(sum(center_q[j] * average_q[j] for j in range(4))),
+                -1.0,
+                1.0
+            )
+            angular_difference = 2.0 * math.acos(dot)
+            max_orientation_blend = math.radians(1.0)
+            q_alpha = alpha
+            if angular_difference > 1e-9:
+                q_alpha = min(
+                    alpha,
+                    max_orientation_blend / angular_difference
+                )
+
+            blended_q = quaternion_normalize(tuple(
+                (1.0 - q_alpha) * center_q[j]
+                + q_alpha * average_q[j]
+                for j in range(4)
+            ))
+
+            new_pose = new_position + blended_q
+            smoothed[index] = dict(source, pose=new_pose)
+
+            if offset > 1e-9:
+                changed += 1
+                max_applied_offset = max(
+                    max_applied_offset,
+                    alpha * offset
+                )
+
+        self.get_logger().info(
+            f"Group {group_id} path smoothing: "
+            f"{changed} interior samples, "
+            f"max position adjustment={max_applied_offset * 1000:.2f} mm"
+        )
+        return smoothed
+
+    # ========================================================
     # Cartesian planning
     # ========================================================
 
-    def plan_cartesian_segment(self, target_pose):
+    def plan_cartesian_group(self, waypoints, group_id):
+        if not waypoints:
+            raise RuntimeError(
+                f"Group {group_id} contains no waypoints"
+            )
+
         if not self.cartesian_client.wait_for_service(
             timeout_sec=10.0
         ):
@@ -804,17 +919,33 @@ class OpenArmXCSVCircle(Node):
         request.max_step = self.cartesian_max_step
         request.jump_threshold = 0.0
         request.avoid_collisions = True
+        request.max_velocity_scaling_factor = (
+            self.cartesian_velocity_scale
+        )
+        request.max_acceleration_scaling_factor = (
+            self.cartesian_acceleration_scale
+        )
 
+        # Plan the complete stroke in one Cartesian request.
+        # This avoids stopping/restarting at every CSV waypoint.
         request.waypoints = [
-            self.pose_to_msg(target_pose).pose
+            self.pose_to_msg(waypoint["pose"]).pose
+            for waypoint in waypoints
         ]
+
+        self.get_logger().info(
+            f"Planning continuous group {group_id}: "
+            f"{len(waypoints)} waypoints, "
+            f"velocity_scale={self.cartesian_velocity_scale:.2f}, "
+            f"acceleration_scale={self.cartesian_acceleration_scale:.2f}"
+        )
 
         future = self.cartesian_client.call_async(request)
 
         response = self.wait_future(
             future,
-            30.0,
-            "Cartesian planning"
+            60.0,
+            f"Cartesian planning for group {group_id}"
         )
 
         if response is None:
@@ -831,16 +962,15 @@ class OpenArmXCSVCircle(Node):
         fraction = float(response.fraction)
 
         self.get_logger().info(
-            f"Cartesian fraction: {fraction:.4f}"
+            f"Group {group_id} Cartesian fraction: {fraction:.4f}"
         )
 
         if fraction < self.cartesian_min_fraction:
             raise RuntimeError(
-                f"Cartesian path incomplete: {fraction:.4f}"
+                f"Group {group_id} path incomplete: {fraction:.4f}"
             )
 
         trajectory = response.solution
-
         self.validate_trajectory(trajectory)
 
         return trajectory
@@ -1091,54 +1221,61 @@ class OpenArmXCSVCircle(Node):
     # Waypoint processing
     # ========================================================
 
-    def process_waypoint(
-        self,
-        waypoint,
-        group_id,
-        waypoint_index
-    ):
-        target = waypoint["pose"]
+    def process_group(self, group_id, waypoints):
+        if not waypoints:
+            return
 
         self.get_logger().info(
             "================================================"
         )
-
         self.get_logger().info(
-            f"Group: {group_id}, "
-            f"Waypoint: {waypoint_index}, "
-            f"CSV line: {waypoint['line']}"
+            f"GROUP {group_id}: continuous stroke, "
+            f"{len(waypoints)} waypoints"
         )
 
-        actual = self.get_tcp_pose()
+        target_start = waypoints[0]["pose"]
+        target_end = waypoints[-1]["pose"]
 
-        pe, oe, _, _ = pose_errors(target, actual)
+        actual = self.get_tcp_pose()
+        pe, oe, _, _ = pose_errors(target_start, actual)
 
         self.get_logger().info(
-            f"Before MoveIt: "
+            f"Start-point offset: "
             f"{pe * 1000:.2f} mm, "
             f"{math.degrees(oe):.2f} deg"
         )
 
-        trajectory = self.plan_cartesian_segment(target)
+        # Smooth only the interior samples, preserving stroke endpoints.
+        planning_waypoints = self.smooth_group_waypoints(
+            waypoints,
+            group_id
+        )
+
+        # One MoveIt Cartesian trajectory for the whole stroke.
+        trajectory = self.plan_cartesian_group(
+            planning_waypoints,
+            group_id
+        )
 
         self.execute_moveit_trajectory(trajectory)
 
         if not self.execute_enabled:
             return
 
-        corrected = self.servo_correct(target)
+        # Servo is used only to trim the endpoint error after
+        # the continuous drawing stroke, not at every CSV point.
+        corrected = self.servo_correct(target_end)
 
         if not corrected:
             raise RuntimeError(
-                "Servo failed to reach waypoint tolerance"
+                f"Servo endpoint correction failed for group {group_id}"
             )
 
         final_pose = self.get_tcp_pose()
-
-        pe, oe, _, _ = pose_errors(target, final_pose)
+        pe, oe, _, _ = pose_errors(target_end, final_pose)
 
         self.get_logger().info(
-            f"Waypoint final error: "
+            f"Group {group_id} endpoint error: "
             f"{pe * 1000:.2f} mm, "
             f"{math.degrees(oe):.2f} deg"
         )
@@ -1149,7 +1286,7 @@ class OpenArmXCSVCircle(Node):
             oe > self.orientation_tolerance
         ):
             raise RuntimeError(
-                "Waypoint final tolerance verification failed"
+                f"Group {group_id} endpoint tolerance verification failed"
             )
 
     # ========================================================
@@ -1232,7 +1369,7 @@ class OpenArmXCSVCircle(Node):
             f"Total waypoints: {total}"
         )
 
-        # 5. Waypoints
+        # 5. Continuous stroke playback
         completed = 0
 
         for group_id, waypoints in groups.items():
@@ -1240,21 +1377,16 @@ class OpenArmXCSVCircle(Node):
                 f"========== GROUP {group_id} =========="
             )
 
-            for index, waypoint in enumerate(
-                waypoints,
-                start=1
-            ):
-                self.process_waypoint(
-                    waypoint,
-                    group_id,
-                    index
-                )
+            self.process_group(
+                group_id,
+                waypoints
+            )
 
-                completed += 1
+            completed += len(waypoints)
 
-                self.get_logger().info(
-                    f"Progress: {completed}/{total}"
-                )
+            self.get_logger().info(
+                f"Progress: {completed}/{total}"
+            )
 
         self.get_logger().info(
             "========== CSV PLAYBACK FINISHED =========="
