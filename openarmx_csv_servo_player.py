@@ -42,7 +42,9 @@ from rclpy.action import ActionClient
 
 import tf2_ros
 
-from geometry_msgs.msg import PoseStamped, TwistStamped
+from geometry_msgs.msg import PoseStamped, TwistStamped, Point
+from visualization_msgs.msg import Marker, MarkerArray
+from rclpy.qos import QoSProfile, DurabilityPolicy
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Int8
 from std_srvs.srv import Trigger
@@ -286,6 +288,40 @@ class OpenArmXCSVCircle(Node):
             10
         )
 
+        # RViz path visualization. TRANSIENT_LOCAL retains the latest
+        # marker arrays so RViz can subscribe after playback starts.
+        path_qos = QoSProfile(depth=1)
+        path_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
+
+        self.target_path_pub = self.create_publisher(
+            MarkerArray,
+            "/openarmx/target_path_markers",
+            path_qos
+        )
+        self.actual_path_pub = self.create_publisher(
+            MarkerArray,
+            "/openarmx/actual_path_markers",
+            path_qos
+        )
+
+        self.actual_path_recording = False
+        self.actual_path_min_spacing = 0.0002  # 0.2 mm
+        self.actual_path_max_points = 10000
+        self.actual_path_marker = Marker()
+        self.actual_path_marker.header.frame_id = self.base_frame
+        self.actual_path_marker.ns = "actual_tcp_path"
+        self.actual_path_marker.id = 0
+        self.actual_path_marker.type = Marker.LINE_STRIP
+        self.actual_path_marker.action = Marker.ADD
+        self.actual_path_marker.scale.x = 0.003
+        self.actual_path_marker.color.r = 1.0
+        self.actual_path_marker.color.g = 0.10
+        self.actual_path_marker.color.b = 0.10
+        self.actual_path_marker.color.a = 1.0
+        self.actual_path_timer = self.create_timer(
+            0.05, self.update_actual_path  # sample at 20 Hz
+        )
+
         # Services
         self.cartesian_client = self.create_client(
             GetCartesianPath,
@@ -328,6 +364,111 @@ class OpenArmXCSVCircle(Node):
     def servo_status_callback(self, msg):
         self.servo_status = int(msg.data)
         self.servo_status_received_at = time.monotonic()
+
+    # ========================================================
+    # RViz target and measured TCP paths
+    # ========================================================
+
+    def publish_target_paths(self, groups):
+        """Publish each CSV group as its own RViz line strip."""
+        marker_array = MarkerArray()
+        stamp = self.get_clock().now().to_msg()
+
+        for marker_id, (group_id, waypoints) in enumerate(groups.items()):
+            marker = Marker()
+            marker.header.frame_id = self.base_frame
+            marker.header.stamp = stamp
+            marker.ns = "csv_target_path"
+            marker.id = marker_id
+            marker.type = Marker.LINE_STRIP
+            marker.action = Marker.ADD
+            marker.pose.orientation.w = 1.0
+            marker.scale.x = 0.003
+            marker.color.r = 0.10
+            marker.color.g = 1.0
+            marker.color.b = 0.10
+            marker.color.a = 1.0
+
+            for waypoint in waypoints:
+                pose = waypoint["pose"]
+                point = Point()
+                point.x, point.y, point.z = pose[0], pose[1], pose[2]
+                marker.points.append(point)
+
+            marker_array.markers.append(marker)
+
+        self.target_path_pub.publish(marker_array)
+        self.get_logger().info(
+            f"RViz target path published: {len(marker_array.markers)} "
+            f"separate CSV groups on /openarmx/target_path_markers "
+            f"(frame={self.base_frame})"
+        )
+
+    def start_actual_path_recording(self, initial_pose):
+        """Begin a fresh measured TCP path using the current TF pose."""
+        self.actual_path_marker.points = []
+        self.actual_path_marker.header.stamp = self.get_clock().now().to_msg()
+        self.actual_path_recording = True
+
+        point = Point()
+        point.x, point.y, point.z = initial_pose[0:3]
+        self.actual_path_marker.points.append(point)
+        self.actual_path_pub.publish(
+            MarkerArray(markers=[self.actual_path_marker])
+        )
+        self.get_logger().info(
+            "RViz measured TCP path recording started: "
+            "/openarmx/actual_path_markers (20 Hz TF sampling)"
+        )
+
+    def update_actual_path(self):
+        """Sample world->TCP TF while MoveIt or Servo is executing."""
+        if not self.actual_path_recording:
+            return
+
+        try:
+            if not self.tf_buffer.can_transform(
+                self.base_frame, self.tcp_link, Time()
+            ):
+                return
+
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame, self.tcp_link, Time()
+            )
+            p = transform.transform.translation
+            values = (p.x, p.y, p.z)
+            if not all(math.isfinite(v) for v in values):
+                return
+
+            if self.actual_path_marker.points:
+                last = self.actual_path_marker.points[-1]
+                distance = math.sqrt(
+                    (p.x - last.x) ** 2
+                    + (p.y - last.y) ** 2
+                    + (p.z - last.z) ** 2
+                )
+                if distance < self.actual_path_min_spacing:
+                    return
+
+            point = Point()
+            point.x, point.y, point.z = values
+            self.actual_path_marker.points.append(point)
+            if len(self.actual_path_marker.points) > self.actual_path_max_points:
+                self.actual_path_marker.points = (
+                    self.actual_path_marker.points[-self.actual_path_max_points:]
+                )
+
+            self.actual_path_marker.header.stamp = (
+                self.get_clock().now().to_msg()
+            )
+            self.actual_path_pub.publish(
+                MarkerArray(markers=[self.actual_path_marker])
+            )
+
+        except Exception as exc:
+            self.get_logger().debug(
+                f"Actual TCP path sampling skipped: {exc}"
+            )
 
     # ========================================================
     # ROS spinning
@@ -498,7 +639,6 @@ class OpenArmXCSVCircle(Node):
                         time.monotonic()
                         - self.joint_state_received_at
                     )
-
                     if age <= self.max_feedback_age:
                         return self.check_joint_state()
 
@@ -998,7 +1138,6 @@ class OpenArmXCSVCircle(Node):
         # ROS 2 Humble installed API:
         # assign trajectory only. Do not assign trajectory_start.
         goal.trajectory = trajectory
-
         future = self.execute_client.send_goal_async(goal)
 
         goal_handle = self.wait_future(
@@ -1415,6 +1554,7 @@ class OpenArmXCSVCircle(Node):
 
         # 3. Initial pose
         initial_pose = self.get_tcp_pose()
+        self.start_actual_path_recording(initial_pose)
 
         self.get_logger().info(
             "Initial TCP pose:\n"
@@ -1431,6 +1571,7 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info("STEP 3: Loading CSV")
 
         groups = self.load_csv()
+        self.publish_target_paths(groups)
 
         total = sum(
             len(points)
