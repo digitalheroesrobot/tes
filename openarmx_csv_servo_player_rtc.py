@@ -8,14 +8,16 @@ MoveIt Cartesian Validation + Real-time MoveIt Servo Tracking
 
 PURPOSE
 -------
-1. Load CSV without modifying it.
-2. Plan each CSV group using MoveIt Cartesian Path.
-3. Validate every planned joint position.
-4. Execute TCP trajectory using MoveIt Servo only.
-5. Combine trajectory feedforward and proportional feedback.
-6. Adapt reference speed to tracking error.
-7. Display instantaneous correction values.
-8. Verify final TCP pose.
+1. Load and validate the original CSV without modifying it.
+2. Read the measured robot state at the beginning of every group.
+3. Plan the current TCP pose -> first CSV point with MoveIt Cartesian Path.
+4. Validate the complete first-point MoveIt trajectory against joint limits.
+5. Execute that first-point positioning trajectory with MoveIt ExecuteTrajectory.
+6. Start one MoveIt Servo session for the group.
+7. Correct first-point TCP position/orientation with P feedback.
+8. Track the remaining CSV path with feedforward + TCP feedback.
+9. Adapt CSV reference time to measured tracking error.
+10. Verify the final TCP pose before starting the next group.
 
 SAFETY
 ------
@@ -43,10 +45,14 @@ DRY RUN. No physical movement unless --execute is specified.
 
 IMPORTANT
 ---------
-MoveIt plans and validates the Cartesian path.
-MoveIt Servo performs physical movement.
-The MoveIt trajectory is NOT executed.
-Never command MoveIt execution and Servo simultaneously.
+For each CSV group, MoveIt plans and executes ONLY the positioning
+trajectory from the measured current state to that group's first point.
+After that action has completed, MoveIt Servo starts in a separate session:
+it corrects the first-point TCP error and tracks the rest of the CSV group.
+MoveIt trajectory execution and Servo tracking are sequential and must
+never run simultaneously.
+
+The RTC loop is a best-effort ROS 2 user-space loop, not hard real-time.
 
 This is a best-effort ROS 2 user-space control loop,
 not a hard real-time controller.
@@ -92,7 +98,9 @@ JOINT_SAFETY_EPSILON = 0.0001
 # Terminal diagnostic output frequency.
 TERMINAL_STATUS_HZ = 10.0
 
-# Servo control frequency.
+# Servo control frequency. Keep aligned with the configured MoveIt Servo
+# command/input rate on the robot. This is the RTC loop rate, not a claim
+# of hard real-time scheduling.
 SERVO_RATE = 100.0
 
 # TCP tolerances.
