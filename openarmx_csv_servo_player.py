@@ -42,9 +42,7 @@ from rclpy.action import ActionClient
 
 import tf2_ros
 
-from geometry_msgs.msg import PoseStamped, TwistStamped, Point
-from visualization_msgs.msg import Marker, MarkerArray
-from rclpy.qos import QoSProfile, DurabilityPolicy
+from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Int8
 from std_srvs.srv import Trigger
@@ -197,7 +195,7 @@ class OpenArmXCSVCircle(Node):
             os.environ.get(
                 "OPENARMX_CSV",
                 "~/openarmx_ws/src/openarmx-painting-robot/"
-                "scene/scripts/1_robot.csv"
+                "scene/scripts/final.csv"
             )
         )
 
@@ -223,26 +221,14 @@ class OpenArmXCSVCircle(Node):
         # Cartesian planning
         self.cartesian_max_step = 0.0025
         self.cartesian_min_fraction = 0.999
-        # Fast drawing: request full MoveIt velocity and acceleration scaling.
-        # Actual speed remains
-        # bounded by the robot/controller limits and collision checking.
-        self.cartesian_velocity_scale = 1.00
-        self.cartesian_acceleration_scale = 1.00
-
-        # Lightly smooth interior samples to reduce small direction changes.
-        # Endpoints are preserved and position correction is capped at 2 mm.
-        self.path_smoothing_strength = 0.50
-        self.path_smoothing_max_offset = 0.004
         self.max_csv_jump = 0.50
 
-        # Servo endpoint correction.
-        # Higher update rate and speed caps reduce correction latency.
-        # The proportional correction law and endpoint-only workflow remain unchanged.
-        self.servo_rate = 50.0
+        # Servo
+        self.servo_rate = 100.0
         self.servo_linear_gain = 0.8
         self.servo_angular_gain = 0.8
-        self.max_linear_speed = 0.015
-        self.max_angular_speed = 0.08
+        self.max_linear_speed = 0.008
+        self.max_angular_speed = 0.04
         self.max_correction_time = 15.0
 
         # Feedback freshness
@@ -290,40 +276,6 @@ class OpenArmXCSVCircle(Node):
             10
         )
 
-        # RViz path visualization. TRANSIENT_LOCAL retains the latest
-        # marker arrays so RViz can subscribe after playback starts.
-        path_qos = QoSProfile(depth=1)
-        path_qos.durability = DurabilityPolicy.TRANSIENT_LOCAL
-
-        self.target_path_pub = self.create_publisher(
-            MarkerArray,
-            "/openarmx/target_path_markers",
-            path_qos
-        )
-        self.actual_path_pub = self.create_publisher(
-            MarkerArray,
-            "/openarmx/actual_path_markers",
-            path_qos
-        )
-
-        self.actual_path_recording = False
-        self.actual_path_min_spacing = 0.0001  # 0.1 mm
-        self.actual_path_max_points = 20000
-        self.actual_path_marker = Marker()
-        self.actual_path_marker.header.frame_id = self.base_frame
-        self.actual_path_marker.ns = "actual_tcp_path"
-        self.actual_path_marker.id = 0
-        self.actual_path_marker.type = Marker.LINE_STRIP
-        self.actual_path_marker.action = Marker.ADD
-        self.actual_path_marker.scale.x = 0.003
-        self.actual_path_marker.color.r = 1.0
-        self.actual_path_marker.color.g = 0.10
-        self.actual_path_marker.color.b = 0.10
-        self.actual_path_marker.color.a = 1.0
-        self.actual_path_timer = self.create_timer(
-            0.02, self.update_actual_path  # sample at 50 Hz
-        )
-
         # Services
         self.cartesian_client = self.create_client(
             GetCartesianPath,
@@ -366,128 +318,6 @@ class OpenArmXCSVCircle(Node):
     def servo_status_callback(self, msg):
         self.servo_status = int(msg.data)
         self.servo_status_received_at = time.monotonic()
-
-    # ========================================================
-    # RViz target and measured TCP paths
-    # ========================================================
-
-    def publish_target_paths(self, groups):
-        """Publish each CSV group as its own RViz line strip."""
-        marker_array = MarkerArray()
-        stamp = self.get_clock().now().to_msg()
-
-        # Remove markers left by a previous run before drawing this run.
-        clear_marker = Marker()
-        clear_marker.header.frame_id = self.base_frame
-        clear_marker.header.stamp = stamp
-        clear_marker.action = Marker.DELETEALL
-        marker_array.markers.append(clear_marker)
-
-        for marker_id, (group_id, waypoints) in enumerate(groups.items()):
-            marker = Marker()
-            marker.header.frame_id = self.base_frame
-            marker.header.stamp = stamp
-            marker.ns = "csv_target_path"
-            marker.id = marker_id
-            marker.type = Marker.LINE_STRIP
-            marker.action = Marker.ADD
-            marker.pose.orientation.w = 1.0
-            marker.scale.x = 0.003
-            marker.color.r = 0.10
-            marker.color.g = 1.0
-            marker.color.b = 0.10
-            marker.color.a = 1.0
-
-            for waypoint in waypoints:
-                pose = waypoint["pose"]
-                point = Point()
-                point.x, point.y, point.z = pose[0], pose[1], pose[2]
-                marker.points.append(point)
-
-            # LINE_STRIP needs at least two points to be visible.
-            if len(marker.points) == 1:
-                marker.points.append(marker.points[0])
-
-            marker_array.markers.append(marker)
-
-        self.target_path_pub.publish(marker_array)
-        self.get_logger().info(
-            f"RViz target path published: {len(marker_array.markers)} "
-            f"separate CSV groups on /openarmx/target_path_markers "
-            f"(frame={self.base_frame})"
-        )
-
-    def start_actual_path_recording(self, initial_pose):
-        """Begin a fresh measured TCP path using the current TF pose."""
-        self.actual_path_marker.points = []
-        self.actual_path_marker.header.stamp = self.get_clock().now().to_msg()
-        self.actual_path_recording = True
-
-        # Clear the previous run's red trace, then publish this run's start.
-        clear_marker = Marker()
-        clear_marker.header.frame_id = self.base_frame
-        clear_marker.header.stamp = self.actual_path_marker.header.stamp
-        clear_marker.action = Marker.DELETEALL
-
-        point = Point()
-        point.x, point.y, point.z = initial_pose[0:3]
-        self.actual_path_marker.points.append(point)
-        self.actual_path_pub.publish(
-            MarkerArray(markers=[clear_marker, self.actual_path_marker])
-        )
-        self.get_logger().info(
-            "RViz measured TCP path recording started: "
-            "/openarmx/actual_path_markers (50 Hz TF sampling)"
-        )
-
-    def update_actual_path(self):
-        """Sample world->TCP TF while MoveIt or Servo is executing."""
-        if not self.actual_path_recording:
-            return
-
-        try:
-            if not self.tf_buffer.can_transform(
-                self.base_frame, self.tcp_link, Time()
-            ):
-                return
-
-            transform = self.tf_buffer.lookup_transform(
-                self.base_frame, self.tcp_link, Time()
-            )
-            p = transform.transform.translation
-            values = (p.x, p.y, p.z)
-            if not all(math.isfinite(v) for v in values):
-                return
-
-            if self.actual_path_marker.points:
-                last = self.actual_path_marker.points[-1]
-                distance = math.sqrt(
-                    (p.x - last.x) ** 2
-                    + (p.y - last.y) ** 2
-                    + (p.z - last.z) ** 2
-                )
-                if distance < self.actual_path_min_spacing:
-                    return
-
-            point = Point()
-            point.x, point.y, point.z = values
-            self.actual_path_marker.points.append(point)
-            if len(self.actual_path_marker.points) > self.actual_path_max_points:
-                self.actual_path_marker.points = (
-                    self.actual_path_marker.points[-self.actual_path_max_points:]
-                )
-
-            self.actual_path_marker.header.stamp = (
-                self.get_clock().now().to_msg()
-            )
-            self.actual_path_pub.publish(
-                MarkerArray(markers=[self.actual_path_marker])
-            )
-
-        except Exception as exc:
-            self.get_logger().debug(
-                f"Actual TCP path sampling skipped: {exc}"
-            )
 
     # ========================================================
     # ROS spinning
@@ -658,6 +488,7 @@ class OpenArmXCSVCircle(Node):
                         time.monotonic()
                         - self.joint_state_received_at
                     )
+
                     if age <= self.max_feedback_age:
                         return self.check_joint_state()
 
@@ -950,115 +781,10 @@ class OpenArmXCSVCircle(Node):
         return msg
 
     # ========================================================
-    # Cartesian path smoothing
-    # ========================================================
-
-    def smooth_group_waypoints(self, waypoints, group_id):
-        """
-        Apply a small, bounded moving-average correction to interior
-        samples. The first/last two samples remain untouched so stroke
-        entry/exit geometry is preserved.
-        """
-        if len(waypoints) < 5 or self.path_smoothing_strength <= 0.0:
-            return waypoints
-
-        weights = (1.0, 2.0, 3.0, 2.0, 1.0)
-        weight_sum = sum(weights)
-        smoothed = list(waypoints)
-        max_applied_offset = 0.0
-        changed = 0
-
-        for index in range(2, len(waypoints) - 2):
-            source = waypoints[index]
-            neighbors = waypoints[index - 2:index + 3]
-
-            average_position = [
-                sum(weights[k] * neighbors[k]["pose"][axis]
-                    for k in range(5)) / weight_sum
-                for axis in range(3)
-            ]
-
-            original_position = source["pose"][:3]
-            delta = [
-                average_position[axis] - original_position[axis]
-                for axis in range(3)
-            ]
-            offset = math.sqrt(sum(value * value for value in delta))
-
-            if offset > self.path_smoothing_max_offset:
-                scale = self.path_smoothing_max_offset / offset
-                delta = [value * scale for value in delta]
-                offset = self.path_smoothing_max_offset
-
-            alpha = self.path_smoothing_strength
-            new_position = tuple(
-                original_position[axis] + alpha * delta[axis]
-                for axis in range(3)
-            )
-
-            # Quaternion weighted average. Align signs to the center
-            # quaternion because q and -q represent the same rotation.
-            center_q = source["pose"][3:7]
-            q_sum = [0.0, 0.0, 0.0, 0.0]
-
-            for k, neighbor in enumerate(neighbors):
-                q = neighbor["pose"][3:7]
-                if sum(center_q[j] * q[j] for j in range(4)) < 0.0:
-                    q = tuple(-value for value in q)
-                for j in range(4):
-                    q_sum[j] += weights[k] * q[j]
-
-            average_q = quaternion_normalize(tuple(q_sum))
-            if sum(center_q[j] * average_q[j] for j in range(4)) < 0.0:
-                average_q = tuple(-value for value in average_q)
-
-            dot = clamp(
-                abs(sum(center_q[j] * average_q[j] for j in range(4))),
-                -1.0,
-                1.0
-            )
-            angular_difference = 2.0 * math.acos(dot)
-            max_orientation_blend = math.radians(1.0)
-            q_alpha = alpha
-            if angular_difference > 1e-9:
-                q_alpha = min(
-                    alpha,
-                    max_orientation_blend / angular_difference
-                )
-
-            blended_q = quaternion_normalize(tuple(
-                (1.0 - q_alpha) * center_q[j]
-                + q_alpha * average_q[j]
-                for j in range(4)
-            ))
-
-            new_pose = new_position + blended_q
-            smoothed[index] = dict(source, pose=new_pose)
-
-            if offset > 1e-9:
-                changed += 1
-                max_applied_offset = max(
-                    max_applied_offset,
-                    alpha * offset
-                )
-
-        self.get_logger().info(
-            f"Group {group_id} path smoothing: "
-            f"{changed} interior samples, "
-            f"max position adjustment={max_applied_offset * 1000:.2f} mm"
-        )
-        return smoothed
-
-    # ========================================================
     # Cartesian planning
     # ========================================================
 
-    def plan_cartesian_group(self, waypoints, group_id):
-        if not waypoints:
-            raise RuntimeError(
-                f"Group {group_id} contains no waypoints"
-            )
-
+    def plan_cartesian_segment(self, target_pose):
         if not self.cartesian_client.wait_for_service(
             timeout_sec=10.0
         ):
@@ -1078,33 +804,17 @@ class OpenArmXCSVCircle(Node):
         request.max_step = self.cartesian_max_step
         request.jump_threshold = 0.0
         request.avoid_collisions = True
-        request.max_velocity_scaling_factor = (
-            self.cartesian_velocity_scale
-        )
-        request.max_acceleration_scaling_factor = (
-            self.cartesian_acceleration_scale
-        )
 
-        # Plan the complete stroke in one Cartesian request.
-        # This avoids stopping/restarting at every CSV waypoint.
         request.waypoints = [
-            self.pose_to_msg(waypoint["pose"]).pose
-            for waypoint in waypoints
+            self.pose_to_msg(target_pose).pose
         ]
-
-        self.get_logger().info(
-            f"Planning continuous group {group_id}: "
-            f"{len(waypoints)} waypoints, "
-            f"velocity_scale={self.cartesian_velocity_scale:.2f}, "
-            f"acceleration_scale={self.cartesian_acceleration_scale:.2f}"
-        )
 
         future = self.cartesian_client.call_async(request)
 
         response = self.wait_future(
             future,
-            60.0,
-            f"Cartesian planning for group {group_id}"
+            30.0,
+            "Cartesian planning"
         )
 
         if response is None:
@@ -1121,15 +831,16 @@ class OpenArmXCSVCircle(Node):
         fraction = float(response.fraction)
 
         self.get_logger().info(
-            f"Group {group_id} Cartesian fraction: {fraction:.4f}"
+            f"Cartesian fraction: {fraction:.4f}"
         )
 
         if fraction < self.cartesian_min_fraction:
             raise RuntimeError(
-                f"Group {group_id} path incomplete: {fraction:.4f}"
+                f"Cartesian path incomplete: {fraction:.4f}"
             )
 
         trajectory = response.solution
+
         self.validate_trajectory(trajectory)
 
         return trajectory
@@ -1157,6 +868,7 @@ class OpenArmXCSVCircle(Node):
         # ROS 2 Humble installed API:
         # assign trajectory only. Do not assign trajectory_start.
         goal.trajectory = trajectory
+
         future = self.execute_client.send_goal_async(goal)
 
         goal_handle = self.wait_future(
@@ -1376,139 +1088,60 @@ class OpenArmXCSVCircle(Node):
                 )
 
     # ========================================================
-    # TCP pose diagnostics
-    # ========================================================
-
-    def log_tcp_pose(self, label, pose):
-        self.get_logger().info(
-            f"{label} [frame={self.base_frame}, tcp={self.tcp_link}]:\n"
-            f"  Position [m]: "
-            f"X={pose[0]:+.6f}, Y={pose[1]:+.6f}, Z={pose[2]:+.6f}\n"
-            f"  Orientation [quaternion]: "
-            f"qx={pose[3]:+.6f}, qy={pose[4]:+.6f}, "
-            f"qz={pose[5]:+.6f}, qw={pose[6]:+.6f}"
-        )
-
-    def log_pose_comparison(self, label, target_pose, actual_pose):
-        position_error, orientation_error, position_vector, rotation_vector = (
-            pose_errors(target_pose, actual_pose)
-        )
-
-        self.get_logger().info(
-            f"{label}:\n"
-            f"  Position error [mm]: "
-            f"X={position_vector[0] * 1000:+.3f}, "
-            f"Y={position_vector[1] * 1000:+.3f}, "
-            f"Z={position_vector[2] * 1000:+.3f}\n"
-            f"  Position error norm: {position_error * 1000:.3f} mm\n"
-            f"  Orientation error vector [deg]: "
-            f"X={math.degrees(rotation_vector[0]):+.4f}, "
-            f"Y={math.degrees(rotation_vector[1]):+.4f}, "
-            f"Z={math.degrees(rotation_vector[2]):+.4f}\n"
-            f"  Orientation error norm: "
-            f"{math.degrees(orientation_error):.4f} deg"
-        )
-
-    # ========================================================
     # Waypoint processing
     # ========================================================
 
-    def process_group(self, group_id, waypoints):
-        if not waypoints:
-            return
+    def process_waypoint(
+        self,
+        waypoint,
+        group_id,
+        waypoint_index
+    ):
+        target = waypoint["pose"]
 
         self.get_logger().info(
             "================================================"
         )
+
         self.get_logger().info(
-            f"GROUP {group_id}: continuous stroke, "
-            f"{len(waypoints)} waypoints"
-        )
-
-        target_start = waypoints[0]["pose"]
-        target_end = waypoints[-1]["pose"]
-
-        self.log_tcp_pose(
-            f"GROUP {group_id} TARGET START",
-            target_start
-        )
-        self.log_tcp_pose(
-            f"GROUP {group_id} TARGET END",
-            target_end
+            f"Group: {group_id}, "
+            f"Waypoint: {waypoint_index}, "
+            f"CSV line: {waypoint['line']}"
         )
 
         actual = self.get_tcp_pose()
-        self.log_tcp_pose(
-            f"GROUP {group_id} TCP BEFORE PLANNING",
-            actual
-        )
-        self.log_pose_comparison(
-            f"GROUP {group_id} START OFFSET "
-            "(actual before planning vs target start)",
-            target_start,
-            actual
+
+        pe, oe, _, _ = pose_errors(target, actual)
+
+        self.get_logger().info(
+            f"Before MoveIt: "
+            f"{pe * 1000:.2f} mm, "
+            f"{math.degrees(oe):.2f} deg"
         )
 
-        # Smooth only the interior samples, preserving stroke endpoints.
-        planning_waypoints = self.smooth_group_waypoints(
-            waypoints,
-            group_id
-        )
-
-        # One MoveIt Cartesian trajectory for the whole stroke.
-        trajectory = self.plan_cartesian_group(
-            planning_waypoints,
-            group_id
-        )
+        trajectory = self.plan_cartesian_segment(target)
 
         self.execute_moveit_trajectory(trajectory)
 
         if not self.execute_enabled:
             return
 
-        # Capture the real TCP pose immediately after MoveIt finishes,
-        # before Servo correction changes the endpoint pose.
-        arrived_pose = self.get_tcp_pose()
-        self.log_tcp_pose(
-            f"GROUP {group_id} ARRIVED AFTER MOVEIT (BEFORE CORRECTION)",
-            arrived_pose
-        )
-        self.log_pose_comparison(
-            f"GROUP {group_id} MOVEIT ARRIVAL ERROR "
-            "(actual vs target end)",
-            target_end,
-            arrived_pose
-        )
-
-        # Servo is used only to trim the endpoint error after
-        # the continuous drawing stroke, not at every CSV point.
-        corrected = self.servo_correct(target_end)
+        corrected = self.servo_correct(target)
 
         if not corrected:
             raise RuntimeError(
-                f"Servo endpoint correction failed for group {group_id}"
+                "Servo failed to reach waypoint tolerance"
             )
 
-        # Read TCP feedback again after Servo has stopped.
         final_pose = self.get_tcp_pose()
-        self.log_tcp_pose(
-            f"GROUP {group_id} FINAL TCP AFTER SERVO CORRECTION",
-            final_pose
-        )
-        self.log_pose_comparison(
-            f"GROUP {group_id} FINAL CORRECTED ERROR "
-            "(actual vs target end)",
-            target_end,
-            final_pose
-        )
-        self.log_pose_comparison(
-            f"GROUP {group_id} SERVO CORRECTION DISPLACEMENT "
-            "(final pose vs pre-correction arrival)",
-            arrived_pose,
-            final_pose
-        )
 
-        pe, oe, _, _ = pose_errors(target_end, final_pose)
+        pe, oe, _, _ = pose_errors(target, final_pose)
+
+        self.get_logger().info(
+            f"Waypoint final error: "
+            f"{pe * 1000:.2f} mm, "
+            f"{math.degrees(oe):.2f} deg"
+        )
 
         if (
             pe > self.position_tolerance
@@ -1516,7 +1149,7 @@ class OpenArmXCSVCircle(Node):
             oe > self.orientation_tolerance
         ):
             raise RuntimeError(
-                f"Group {group_id} endpoint tolerance verification failed"
+                "Waypoint final tolerance verification failed"
             )
 
     # ========================================================
@@ -1573,7 +1206,6 @@ class OpenArmXCSVCircle(Node):
 
         # 3. Initial pose
         initial_pose = self.get_tcp_pose()
-        self.start_actual_path_recording(initial_pose)
 
         self.get_logger().info(
             "Initial TCP pose:\n"
@@ -1590,7 +1222,6 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info("STEP 3: Loading CSV")
 
         groups = self.load_csv()
-        self.publish_target_paths(groups)
 
         total = sum(
             len(points)
@@ -1601,7 +1232,7 @@ class OpenArmXCSVCircle(Node):
             f"Total waypoints: {total}"
         )
 
-        # 5. Continuous stroke playback
+        # 5. Waypoints
         completed = 0
 
         for group_id, waypoints in groups.items():
@@ -1609,16 +1240,21 @@ class OpenArmXCSVCircle(Node):
                 f"========== GROUP {group_id} =========="
             )
 
-            self.process_group(
-                group_id,
-                waypoints
-            )
+            for index, waypoint in enumerate(
+                waypoints,
+                start=1
+            ):
+                self.process_waypoint(
+                    waypoint,
+                    group_id,
+                    index
+                )
 
-            completed += len(waypoints)
+                completed += 1
 
-            self.get_logger().info(
-                f"Progress: {completed}/{total}"
-            )
+                self.get_logger().info(
+                    f"Progress: {completed}/{total}"
+                )
 
         self.get_logger().info(
             "========== CSV PLAYBACK FINISHED =========="
