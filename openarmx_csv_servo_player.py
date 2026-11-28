@@ -20,6 +20,22 @@ TARGET TOLERANCE
 Position: <= 5 mm
 Orientation: <= 3 degrees
 
+RVIZ VISUALIZATION
+------------------
+Target path: /openarmx/target_path_markers (green)
+Actual TCP path: /openarmx/actual_path_markers (red)
+Fixed frame: world
+
+SERVO TUNING
+------------
+Optional environment variables:
+OPENARMX_SERVO_RATE (default 100 Hz)
+OPENARMX_SERVO_LINEAR_GAIN (default 0.8)
+OPENARMX_SERVO_ANGULAR_GAIN (default 0.8)
+OPENARMX_SERVO_LINEAR_SPEED (default 0.020 m/s)
+OPENARMX_SERVO_ANGULAR_SPEED (default 0.10 rad/s)
+OPENARMX_SERVO_MAX_CORRECTION_TIME (default 15 s)
+
 DEFAULT
 -------
 DRY RUN. No physical motion.
