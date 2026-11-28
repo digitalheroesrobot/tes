@@ -1192,6 +1192,9 @@ class OpenArmXCSVCircle(Node):
                 "/execute_trajectory unavailable"
             )
 
+        if self.stop_requested:
+            raise StopRequested("Stop requested before MoveIt trajectory submission")
+
         goal = ExecuteTrajectory.Goal()
 
         # ROS 2 Humble installed API:
@@ -1268,8 +1271,19 @@ class OpenArmXCSVCircle(Node):
             self.active_execute_goal = None
 
         if self.stop_requested:
+            try:
+                stopped_pose = self.get_tcp_pose(timeout=2.0)
+                self.get_logger().warning(
+                    "STOP & HOLD final TCP pose: "
+                    f"x={stopped_pose[0]:.6f}, y={stopped_pose[1]:.6f}, "
+                    f"z={stopped_pose[2]:.6f}"
+                )
+            except Exception as exc:
+                self.get_logger().error(
+                    f"Could not read TCP pose after stop: {exc}"
+                )
             self.get_logger().warning(
-                "MoveIt trajectory stopped at the controller's current stopping position"
+                "MoveIt trajectory cancellation finished; CSV playback will not advance to another waypoint"
             )
             raise StopRequested("CSV playback stopped by operator")
 
