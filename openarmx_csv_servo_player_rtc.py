@@ -1469,11 +1469,27 @@ class OpenArmXRealtimeServoPlayer(Node):
             for item in points
         ]
 
-        # Do not set request.path_constraints.
-        # Joint constraints previously reduced the Cartesian
-        # path fraction substantially.
-        #
-        # Soft joint safety is validated after MoveIt planning.
+        # Keep the Cartesian IK branch away from the joint5 physical stop.
+        # Joint4 starts at its physical lower endpoint on the home posture,
+        # so its path interval allows that start value and then remains below
+        # the operational upper clearance. The initial posture is moved to
+        # the redundant safe configuration before this Cartesian plan.
+        request.path_constraints = Constraints()
+        j4_constraint = JointConstraint()
+        j4_constraint.joint_name = "openarmx_left_joint4"
+        j4_constraint.position = 0.82505
+        j4_constraint.tolerance_below = 0.82495
+        j4_constraint.tolerance_above = 0.82495
+        j4_constraint.weight = 1.0
+        request.path_constraints.joint_constraints.append(j4_constraint)
+
+        j5_constraint = JointConstraint()
+        j5_constraint.joint_name = "openarmx_left_joint5"
+        j5_constraint.position = 0.0
+        j5_constraint.tolerance_below = 1.35
+        j5_constraint.tolerance_above = 1.35
+        j5_constraint.weight = 1.0
+        request.path_constraints.joint_constraints.append(j5_constraint)
 
         self.get_logger().info(
             f"MoveIt planning group {group_id}: "
@@ -1481,7 +1497,8 @@ class OpenArmXRealtimeServoPlayer(Node):
         )
 
         self.get_logger().info(
-            "Cartesian planning without joint path_constraints"
+            "Cartesian planning with joint4/joint5 path safety constraints: "
+            "joint4=[0.0001, 1.6500], joint5=[-1.3500, 1.3500]"
         )
 
         self.get_logger().info(
@@ -3012,11 +3029,26 @@ class OpenArmXRealtimeServoPlayer(Node):
             )
 
             # ------------------------------------------------
-            # STEP B: MoveIt plans current state -> first point
+            # STEP B: Reconfigure redundant joints at the CURRENT TCP
+            # pose before planning the first CSV Cartesian segment.
+            # The previous order was unsafe: Cartesian planning could
+            # already drive joint5 to its hard stop before this check.
+            # ------------------------------------------------
+
+            self.reconfigure_first_point_joints(
+                group_id,
+                current_tcp_pose
+            )
+
+            # Refresh the measured TCP pose after the joint reconfiguration.
+            current_tcp_pose = self.get_tcp_pose()
+
+            # ------------------------------------------------
+            # STEP C: MoveIt plans current state -> first point
             # ------------------------------------------------
 
             self.get_logger().info(
-                f"GROUP {group_id} STEP B: "
+                f"GROUP {group_id} STEP C: "
                 "Planning MoveIt path to first CSV TCP point"
             )
 
@@ -3061,17 +3093,6 @@ class OpenArmXRealtimeServoPlayer(Node):
                 )
 
             # ------------------------------------------------
-            # STEP D: Reconfigure redundant joints if joint4/joint5
-            # are too close to their physical limits. TCP pose is
-            # held at the first CSV waypoint and re-verified.
-            # ------------------------------------------------
-
-            self.reconfigure_first_point_joints(
-                group_id,
-                first_target
-            )
-
-            # ------------------------------------------------
             # STEP E: Servo initial correction + RTC tracking
             # ------------------------------------------------
 
@@ -3094,7 +3115,7 @@ class OpenArmXRealtimeServoPlayer(Node):
             # It would create an unnecessary second Servo session.
 
             self.get_logger().info(
-                f"GROUP {group_id} STEP D: "
+                f"GROUP {group_id} STEP E: "
                 "Servo initial correction + RTC tracking"
             )
 
