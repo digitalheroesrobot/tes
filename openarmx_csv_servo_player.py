@@ -46,6 +46,8 @@ from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Int8
 from std_srvs.srv import Trigger
+from visualization_msgs.msg import Marker, MarkerArray
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import GetCartesianPath
@@ -230,6 +232,10 @@ class OpenArmXCSVCircle(Node):
         self.max_linear_speed = 0.008
         self.max_angular_speed = 0.04
         self.max_correction_time = 15.0
+        self.max_linear_acceleration = 0.12
+        self.max_angular_acceleration = 0.8
+        self.servo_log_period = 0.25
+        self.command_tf_cache_period = 0.5
 
         # Feedback freshness
         self.max_feedback_age = 0.5
@@ -254,6 +260,23 @@ class OpenArmXCSVCircle(Node):
         self.servo_status = None
         self.servo_status_received_at = None
 
+        # RViz trajectory visualization (world frame)
+        self.target_path = []
+        self.actual_path = []
+        self.last_actual_publish = 0.0
+        self.last_servo_log = 0.0
+        self.command_frame_orientation = None
+        self.command_frame_orientation_time = 0.0
+        self.last_servo_linear = (0.0, 0.0, 0.0)
+        self.last_servo_angular = (0.0, 0.0, 0.0)
+        self.last_servo_command_time = None
+        self.visualization_qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL
+        )
+
         # Subscribers
         self.joint_sub = self.create_subscription(
             JointState,
@@ -274,6 +297,18 @@ class OpenArmXCSVCircle(Node):
             TwistStamped,
             "/servo_node/delta_twist_cmds",
             10
+        )
+
+        # RViz: green target path and red measured TCP path
+        self.target_path_pub = self.create_publisher(
+            MarkerArray,
+            "/openarmx/target_path_markers",
+            self.visualization_qos
+        )
+        self.actual_path_pub = self.create_publisher(
+            MarkerArray,
+            "/openarmx/actual_path_markers",
+            self.visualization_qos
         )
 
         # Services
@@ -438,9 +473,18 @@ class OpenArmXCSVCircle(Node):
         raise RuntimeError("ROS shutdown during TCP TF lookup")
 
     def get_command_frame_orientation(self):
+        now = time.monotonic()
+        if (
+            self.command_frame_orientation is not None
+            and now - self.command_frame_orientation_time
+                < self.command_tf_cache_period
+        ):
+            return self.command_frame_orientation
+
         start = time.monotonic()
 
         while rclpy.ok():
+            now = time.monotonic()
             try:
                 if self.tf_buffer.can_transform(
                     self.base_frame,
@@ -455,9 +499,11 @@ class OpenArmXCSVCircle(Node):
 
                     q = transform.transform.rotation
 
-                    return quaternion_normalize(
+                    self.command_frame_orientation = quaternion_normalize(
                         (q.x, q.y, q.z, q.w)
                     )
+                    self.command_frame_orientation_time = time.monotonic()
+                    return self.command_frame_orientation
 
             except Exception as exc:
                 self.get_logger().debug(str(exc))
@@ -781,6 +827,126 @@ class OpenArmXCSVCircle(Node):
         return msg
 
     # ========================================================
+    # RViz trajectory visualization
+    # ========================================================
+
+    def _make_path_marker(self, points, namespace, marker_id, color, width):
+        marker = Marker()
+        marker.header.frame_id = self.base_frame
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = namespace
+        marker.id = marker_id
+        marker.type = Marker.LINE_STRIP
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = width
+        marker.color.r, marker.color.g, marker.color.b, marker.color.a = color
+        marker.lifetime.sec = 0
+        marker.lifetime.nanosec = 0
+        marker.points = points
+        return marker
+
+    def publish_target_path(self, groups):
+        from geometry_msgs.msg import Point
+
+        self.target_path = [
+            waypoint["pose"]
+            for waypoints in groups.values()
+            for waypoint in waypoints
+        ]
+        markers = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        markers.markers.append(clear)
+
+        points = []
+        for pose in self.target_path:
+            point = Point()
+            point.x, point.y, point.z = pose[:3]
+            points.append(point)
+
+        if len(points) >= 2:
+            markers.markers.append(
+                self._make_path_marker(
+                    points, "target_path", 0, (0.05, 0.95, 0.15, 1.0), 0.003
+                )
+            )
+
+        # Small spheres make individual CSV targets visible in RViz.
+        target_points = Marker()
+        target_points.header.frame_id = self.base_frame
+        target_points.header.stamp = self.get_clock().now().to_msg()
+        target_points.ns = "target_waypoints"
+        target_points.id = 1
+        target_points.type = Marker.SPHERE_LIST
+        target_points.action = Marker.ADD
+        target_points.pose.orientation.w = 1.0
+        target_points.scale.x = 0.006
+        target_points.scale.y = 0.006
+        target_points.scale.z = 0.006
+        target_points.color.r = 0.1
+        target_points.color.g = 1.0
+        target_points.color.b = 0.2
+        target_points.color.a = 0.8
+        target_points.points = points
+        markers.markers.append(target_points)
+        self.target_path_pub.publish(markers)
+
+        self.get_logger().info(
+            f"RViz target path published: {len(self.target_path)} points "
+            "(/openarmx/target_path_markers, green)"
+        )
+
+    def record_actual_pose(self, pose, force=False):
+        now = time.monotonic()
+        if self.actual_path:
+            previous = self.actual_path[-1]
+            distance = math.sqrt(sum((pose[i] - previous[i]) ** 2 for i in range(3)))
+            if distance < 0.0005 and not force:
+                return
+        self.actual_path.append(tuple(pose))
+        # Bound memory and RViz marker size on very long CSV recordings.
+        if len(self.actual_path) > 30000:
+            self.actual_path = self.actual_path[::2]
+        if force or now - self.last_actual_publish >= 0.05:
+            self.publish_actual_path()
+            self.last_actual_publish = now
+
+    def publish_actual_path(self):
+        from geometry_msgs.msg import Point
+
+        markers = MarkerArray()
+        points = []
+        for pose in self.actual_path:
+            point = Point()
+            point.x, point.y, point.z = pose[:3]
+            points.append(point)
+
+        if len(points) >= 2:
+            markers.markers.append(
+                self._make_path_marker(
+                    points, "actual_tcp_path", 0, (1.0, 0.08, 0.05, 1.0), 0.004
+                )
+            )
+        if points:
+            current = Marker()
+            current.header.frame_id = self.base_frame
+            current.header.stamp = self.get_clock().now().to_msg()
+            current.ns = "actual_tcp_position"
+            current.id = 1
+            current.type = Marker.SPHERE
+            current.action = Marker.ADD
+            current.pose.position = points[-1]
+            current.pose.orientation.w = 1.0
+            current.scale.x = current.scale.y = current.scale.z = 0.012
+            current.color.r = 1.0
+            current.color.g = 0.05
+            current.color.b = 0.02
+            current.color.a = 1.0
+            markers.markers.append(current)
+        self.actual_path_pub.publish(markers)
+
+    # ========================================================
     # Cartesian planning
     # ========================================================
 
@@ -989,6 +1155,20 @@ class OpenArmXCSVCircle(Node):
     # Servo correction
     # ========================================================
 
+    @staticmethod
+    def _limit_vector(vector, maximum):
+        magnitude = math.sqrt(sum(value * value for value in vector))
+        if magnitude <= maximum or magnitude < 1e-12:
+            return tuple(vector)
+        scale = maximum / magnitude
+        return tuple(value * scale for value in vector)
+
+    @staticmethod
+    def _slew_vector(target, previous, max_delta):
+        delta = tuple(target[i] - previous[i] for i in range(3))
+        delta = OpenArmXCSVCircle._limit_vector(delta, max_delta)
+        return tuple(previous[i] + delta[i] for i in range(3))
+
     def servo_correct(self, target_pose):
         if not self.execute_enabled:
             self.get_logger().warning(
@@ -1028,11 +1208,16 @@ class OpenArmXCSVCircle(Node):
                     rotation_vector
                 ) = pose_errors(target_pose, actual_pose)
 
-                self.get_logger().info(
-                    "TCP error: "
-                    f"{position_error * 1000:.2f} mm, "
-                    f"{math.degrees(orientation_error):.2f} deg"
-                )
+                self.record_actual_pose(actual_pose)
+
+                now = time.monotonic()
+                if now - self.last_servo_log >= self.servo_log_period:
+                    self.get_logger().info(
+                        "TCP error: "
+                        f"{position_error * 1000:.2f} mm, "
+                        f"{math.degrees(orientation_error):.2f} deg"
+                    )
+                    self.last_servo_log = now
 
                 if (
                     position_error <= self.position_tolerance
@@ -1042,34 +1227,47 @@ class OpenArmXCSVCircle(Node):
                     success = True
                     break
 
-                linear = tuple(
-                    clamp(
-                        self.servo_linear_gain * value,
-                        -self.max_linear_speed,
-                        self.max_linear_speed
-                    )
+                # Vector saturation preserves direction (unlike per-axis clipping).
+                linear_raw = tuple(
+                    self.servo_linear_gain * value
                     for value in position_vector
                 )
-
-                angular = tuple(
-                    clamp(
-                        self.servo_angular_gain * value,
-                        -self.max_angular_speed,
-                        self.max_angular_speed
-                    )
+                angular_raw = tuple(
+                    self.servo_angular_gain * value
                     for value in rotation_vector
                 )
-
-                self.publish_servo_velocity(
-                    linear,
-                    angular
+                linear = self._limit_vector(
+                    linear_raw, self.max_linear_speed
                 )
+                angular = self._limit_vector(
+                    angular_raw, self.max_angular_speed
+                )
+
+                dt = period if self.last_servo_command_time is None else clamp(
+                    now - self.last_servo_command_time, 0.001, 0.1
+                )
+                linear = self._slew_vector(
+                    linear, self.last_servo_linear,
+                    self.max_linear_acceleration * dt
+                )
+                angular = self._slew_vector(
+                    angular, self.last_servo_angular,
+                    self.max_angular_acceleration * dt
+                )
+                self.last_servo_linear = linear
+                self.last_servo_angular = angular
+                self.last_servo_command_time = now
+
+                self.publish_servo_velocity(linear, angular)
 
                 self.spin_wait(period)
 
             return success
 
         finally:
+            self.last_servo_linear = (0.0, 0.0, 0.0)
+            self.last_servo_angular = (0.0, 0.0, 0.0)
+            self.last_servo_command_time = None
             try:
                 self.publish_zero_velocity()
             except Exception as exc:
@@ -1134,6 +1332,7 @@ class OpenArmXCSVCircle(Node):
             )
 
         final_pose = self.get_tcp_pose()
+        self.record_actual_pose(final_pose, force=True)
 
         pe, oe, _, _ = pose_errors(target, final_pose)
 
@@ -1222,6 +1421,8 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info("STEP 3: Loading CSV")
 
         groups = self.load_csv()
+        self.publish_target_path(groups)
+        self.record_actual_pose(self.get_tcp_pose(), force=True)
 
         total = sum(
             len(points)
