@@ -2462,10 +2462,10 @@ class OpenArmXRealtimeServoPlayer(Node):
 
             # Detect a frozen Servo/TCP response instead of waiting forever
             # with a permanently paused CSV reference.
-            best_position_error = float("inf")
+            paused_error_metric = None
             last_position_progress_time = start_wall_time
             no_progress_timeout = 2.5
-            progress_epsilon = 0.0005
+            progress_epsilon = 0.01
 
             while rclpy.ok():
                 now = time.monotonic()
@@ -2505,35 +2505,52 @@ class OpenArmXRealtimeServoPlayer(Node):
 
                 time_scale = self.calculate_time_scale(pe, oe)
 
-                # Track whether the measured TCP is actually approaching
-                # its current reference. If Servo commands are being
-                # published but feedback does not improve, abort safely.
-                if pe < best_position_error - progress_epsilon:
-                    best_position_error = pe
-                    last_position_progress_time = now
+                # While the CSV clock is paused, monitor a normalized
+                # combined position/orientation error. Reset this monitor
+                # whenever reference progression resumes, so a previous
+                # waypoint's smaller error cannot cause a false timeout.
+                if time_scale == 0.0:
+                    error_metric = max(
+                        pe / max(self.stop_position_error, 1e-9),
+                        oe / max(self.stop_orientation_error, 1e-9)
+                    )
 
-                if (
-                    time_scale == 0.0
-                    and now - last_position_progress_time
-                    > no_progress_timeout
-                ):
-                    status_text = (
-                        str(self.servo_status)
-                        if self.servo_status is not None
-                        else "not received"
-                    )
-                    subscriber_count = (
-                        self.servo_pub.get_subscription_count()
-                    )
-                    raise RuntimeError(
-                        f"Group {group_id}: TCP made no measurable "
-                        f"progress for {no_progress_timeout:.1f}s while "
-                        f"reference time was paused. "
-                        f"position_error={pe * 1000:.2f}mm, "
-                        f"Servo status={status_text}, "
-                        f"command subscribers={subscriber_count}. "
-                        "Aborting instead of holding a frozen trajectory."
-                    )
+                    if paused_error_metric is None:
+                        paused_error_metric = error_metric
+                        last_position_progress_time = now
+                    elif (
+                        error_metric
+                        < paused_error_metric - progress_epsilon
+                    ):
+                        paused_error_metric = error_metric
+                        last_position_progress_time = now
+
+                    if (
+                        now - last_position_progress_time
+                        > no_progress_timeout
+                    ):
+                        status_text = (
+                            str(self.servo_status)
+                            if self.servo_status is not None
+                            else "not received"
+                        )
+                        subscriber_count = (
+                            self.servo_pub.get_subscription_count()
+                        )
+                        raise RuntimeError(
+                            f"Group {group_id}: TCP made no measurable "
+                            f"progress for {no_progress_timeout:.1f}s while "
+                            f"reference time was paused. "
+                            f"position_error={pe * 1000:.2f}mm, "
+                            f"orientation_error="
+                            f"{math.degrees(oe):.2f}deg, "
+                            f"Servo status={status_text}, "
+                            f"command subscribers={subscriber_count}. "
+                            "Aborting instead of holding a frozen trajectory."
+                        )
+                else:
+                    paused_error_metric = None
+                    last_position_progress_time = now
 
                 phase = "TRACKING"
 
