@@ -93,8 +93,8 @@ JOINT_SAFETY_MARGIN = 0.0001
 
 # Extra operational clearance for the two joints that approached their
 # physical limits. These values do NOT change the URDF/hard joint limits.
-RECONFIGURE_JOINT4_SAFE = (0.15, 1.65)
-RECONFIGURE_JOINT5_SAFE = (-1.35, 1.35)
+RECONFIGURE_JOINT4_SAFE = (0.0002, 1.7998)
+RECONFIGURE_JOINT5_SAFE = (-1.4998, 1.4998)
 RECONFIGURE_IK_ATTEMPTS = 24
 RECONFIGURE_IK_TIMEOUT = 0.25
 RECONFIGURE_PLAN_TIME = 8.0
@@ -1477,17 +1477,17 @@ class OpenArmXRealtimeServoPlayer(Node):
         request.path_constraints = Constraints()
         j4_constraint = JointConstraint()
         j4_constraint.joint_name = "openarmx_left_joint4"
-        j4_constraint.position = 0.82505
-        j4_constraint.tolerance_below = 0.82495
-        j4_constraint.tolerance_above = 0.82495
+        j4_constraint.position = 0.9000
+        j4_constraint.tolerance_below = 0.8998
+        j4_constraint.tolerance_above = 0.8998
         j4_constraint.weight = 1.0
         request.path_constraints.joint_constraints.append(j4_constraint)
 
         j5_constraint = JointConstraint()
         j5_constraint.joint_name = "openarmx_left_joint5"
         j5_constraint.position = 0.0
-        j5_constraint.tolerance_below = 1.35
-        j5_constraint.tolerance_above = 1.35
+        j5_constraint.tolerance_below = 1.4998
+        j5_constraint.tolerance_above = 1.4998
         j5_constraint.weight = 1.0
         request.path_constraints.joint_constraints.append(j5_constraint)
 
@@ -1498,7 +1498,7 @@ class OpenArmXRealtimeServoPlayer(Node):
 
         self.get_logger().info(
             "Cartesian planning with joint4/joint5 path safety constraints: "
-            "joint4=[0.0001, 1.6500], joint5=[-1.3500, 1.3500]"
+            "joint4=[0.0002, 1.7998], joint5=[-1.4998, 1.4998]"
         )
 
         self.get_logger().info(
