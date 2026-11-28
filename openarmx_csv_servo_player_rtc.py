@@ -93,12 +93,14 @@ JOINT_SAFETY_MARGIN = 0.0001
 
 # Extra operational clearance for the two joints that approached their
 # physical limits. These values do NOT change the URDF/hard joint limits.
-RECONFIGURE_JOINT4_SAFE = (0.0, 1.7998)
-RECONFIGURE_JOINT5_SAFE = (-1.4998, 1.4998)
+# Keep Servo away from the joint4 upper stop observed during playback.
+# These are operational clearances, not changes to physical URDF limits.
+RECONFIGURE_JOINT4_SAFE = (0.20, 1.60)
+RECONFIGURE_JOINT5_SAFE = (-1.35, 1.35)
 RECONFIGURE_IK_ATTEMPTS = 24
 RECONFIGURE_IK_TIMEOUT = 0.25
 RECONFIGURE_PLAN_TIME = 8.0
-RECONFIGURE_JOINT_TOLERANCE = 0.015
+RECONFIGURE_JOINT_TOLERANCE = 0.001
 RECONFIGURE_TCP_POSITION_TOLERANCE = 0.002
 RECONFIGURE_TCP_ORIENTATION_TOLERANCE = math.radians(1.0)
 
@@ -1469,25 +1471,35 @@ class OpenArmXRealtimeServoPlayer(Node):
             for item in points
         ]
 
-        # Keep the Cartesian IK branch away from the joint5 physical stop.
-        # Joint4 starts at its physical lower endpoint on the home posture,
-        # so its path interval allows that start value and then remains below
-        # the operational upper clearance. The initial posture is moved to
-        # the redundant safe configuration before this Cartesian plan.
+        # Constrain the entire Cartesian path to the operational joint
+        # clearance intervals. This prevents planning a path that reaches
+        # the Servo joint-limit warning region near either stop.
         request.path_constraints = Constraints()
         j4_constraint = JointConstraint()
         j4_constraint.joint_name = "openarmx_left_joint4"
-        j4_constraint.position = 0.9000
-        j4_constraint.tolerance_below = 0.9000
-        j4_constraint.tolerance_above = 0.8998
+        j4_constraint.position = (
+            RECONFIGURE_JOINT4_SAFE[0] + RECONFIGURE_JOINT4_SAFE[1]
+        ) / 2.0
+        j4_constraint.tolerance_below = (
+            RECONFIGURE_JOINT4_SAFE[1] - RECONFIGURE_JOINT4_SAFE[0]
+        ) / 2.0
+        j4_constraint.tolerance_above = (
+            RECONFIGURE_JOINT4_SAFE[1] - RECONFIGURE_JOINT4_SAFE[0]
+        ) / 2.0
         j4_constraint.weight = 1.0
         request.path_constraints.joint_constraints.append(j4_constraint)
 
         j5_constraint = JointConstraint()
         j5_constraint.joint_name = "openarmx_left_joint5"
-        j5_constraint.position = 0.0
-        j5_constraint.tolerance_below = 1.4998
-        j5_constraint.tolerance_above = 1.4998
+        j5_constraint.position = (
+            RECONFIGURE_JOINT5_SAFE[0] + RECONFIGURE_JOINT5_SAFE[1]
+        ) / 2.0
+        j5_constraint.tolerance_below = (
+            RECONFIGURE_JOINT5_SAFE[1] - RECONFIGURE_JOINT5_SAFE[0]
+        ) / 2.0
+        j5_constraint.tolerance_above = (
+            RECONFIGURE_JOINT5_SAFE[1] - RECONFIGURE_JOINT5_SAFE[0]
+        ) / 2.0
         j5_constraint.weight = 1.0
         request.path_constraints.joint_constraints.append(j5_constraint)
 
@@ -1497,8 +1509,9 @@ class OpenArmXRealtimeServoPlayer(Node):
         )
 
         self.get_logger().info(
-            "Cartesian planning with joint4/joint5 path safety constraints: "
-            "joint4=[0.0000, 1.7998], joint5=[-1.4998, 1.4998]"
+            "Cartesian planning with joint4/joint5 operational clearance: "
+            f"joint4={RECONFIGURE_JOINT4_SAFE}, "
+            f"joint5={RECONFIGURE_JOINT5_SAFE}"
         )
 
         self.get_logger().info(
@@ -1733,8 +1746,8 @@ class OpenArmXRealtimeServoPlayer(Node):
             item = JointConstraint()
             item.joint_name = name
             item.position = float(target[name])
-            item.tolerance_above = 0.001
-            item.tolerance_below = 0.001
+            item.tolerance_above = RECONFIGURE_JOINT_TOLERANCE
+            item.tolerance_below = RECONFIGURE_JOINT_TOLERANCE
             item.weight = 1.0
             constraints.joint_constraints.append(item)
         request.goal_constraints = [constraints]
@@ -1773,7 +1786,7 @@ class OpenArmXRealtimeServoPlayer(Node):
         current = self.check_joint_state()
         if not self._needs_joint_reconfiguration(current):
             self.get_logger().info(
-                "First-point joint4/joint5 safety intervals already satisfied"
+                "First-point joint4/joint5 operational clearance already satisfied"
             )
             return
 
@@ -3089,6 +3102,29 @@ class OpenArmXRealtimeServoPlayer(Node):
                 self.get_logger().info(
                     f"GROUP {group_id}: "
                     "DRY RUN - MoveIt physical execution skipped"
+                )
+
+            # ------------------------------------------------
+            # STEP D: Verify operational joint clearance before Servo.
+            # The Cartesian trajectory must not leave the redundant-joint
+            # clearance interval. Abort before Servo if measured feedback
+            # does not confirm the planned safe posture.
+            # ------------------------------------------------
+
+            if self.execute_enabled:
+                positioned_positions = self.check_joint_state()
+                if not self._safe_reconfiguration_solution(positioned_positions):
+                    j4 = positioned_positions["openarmx_left_joint4"]
+                    j5 = positioned_positions["openarmx_left_joint5"]
+                    raise RuntimeError(
+                        f"Group {group_id}: post-positioning joint clearance "
+                        f"failed (joint4={j4:.4f}, joint5={j5:.4f}); "
+                        "Servo will not start."
+                    )
+                self.get_logger().info(
+                    f"GROUP {group_id}: pre-Servo joint clearance PASSED "
+                    f"(joint4={positioned_positions['openarmx_left_joint4']:.4f}, "
+                    f"joint5={positioned_positions['openarmx_left_joint5']:.4f})"
                 )
 
             # ------------------------------------------------
