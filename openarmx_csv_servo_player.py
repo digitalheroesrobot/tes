@@ -221,6 +221,9 @@ class OpenArmXCSVCircle(Node):
         # Cartesian planning
         self.cartesian_max_step = 0.0025
         self.cartesian_min_fraction = 0.999
+        # Fast drawing speed with a more conservative acceleration ramp.
+        self.cartesian_velocity_scale = 0.90
+        self.cartesian_acceleration_scale = 0.70
         self.max_csv_jump = 0.50
 
         # Servo
@@ -784,7 +787,12 @@ class OpenArmXCSVCircle(Node):
     # Cartesian planning
     # ========================================================
 
-    def plan_cartesian_segment(self, target_pose):
+    def plan_cartesian_group(self, waypoints, group_id):
+        if not waypoints:
+            raise RuntimeError(
+                f"Group {group_id} contains no waypoints"
+            )
+
         if not self.cartesian_client.wait_for_service(
             timeout_sec=10.0
         ):
@@ -804,17 +812,33 @@ class OpenArmXCSVCircle(Node):
         request.max_step = self.cartesian_max_step
         request.jump_threshold = 0.0
         request.avoid_collisions = True
+        request.max_velocity_scaling_factor = (
+            self.cartesian_velocity_scale
+        )
+        request.max_acceleration_scaling_factor = (
+            self.cartesian_acceleration_scale
+        )
 
+        # Plan the complete stroke in one Cartesian request.
+        # This avoids stopping/restarting at every CSV waypoint.
         request.waypoints = [
-            self.pose_to_msg(target_pose).pose
+            self.pose_to_msg(waypoint["pose"]).pose
+            for waypoint in waypoints
         ]
+
+        self.get_logger().info(
+            f"Planning continuous group {group_id}: "
+            f"{len(waypoints)} waypoints, "
+            f"velocity_scale={self.cartesian_velocity_scale:.2f}, "
+            f"acceleration_scale={self.cartesian_acceleration_scale:.2f}"
+        )
 
         future = self.cartesian_client.call_async(request)
 
         response = self.wait_future(
             future,
-            30.0,
-            "Cartesian planning"
+            60.0,
+            f"Cartesian planning for group {group_id}"
         )
 
         if response is None:
@@ -831,16 +855,15 @@ class OpenArmXCSVCircle(Node):
         fraction = float(response.fraction)
 
         self.get_logger().info(
-            f"Cartesian fraction: {fraction:.4f}"
+            f"Group {group_id} Cartesian fraction: {fraction:.4f}"
         )
 
         if fraction < self.cartesian_min_fraction:
             raise RuntimeError(
-                f"Cartesian path incomplete: {fraction:.4f}"
+                f"Group {group_id} path incomplete: {fraction:.4f}"
             )
 
         trajectory = response.solution
-
         self.validate_trajectory(trajectory)
 
         return trajectory
@@ -1091,54 +1114,55 @@ class OpenArmXCSVCircle(Node):
     # Waypoint processing
     # ========================================================
 
-    def process_waypoint(
-        self,
-        waypoint,
-        group_id,
-        waypoint_index
-    ):
-        target = waypoint["pose"]
+    def process_group(self, group_id, waypoints):
+        if not waypoints:
+            return
 
         self.get_logger().info(
             "================================================"
         )
-
         self.get_logger().info(
-            f"Group: {group_id}, "
-            f"Waypoint: {waypoint_index}, "
-            f"CSV line: {waypoint['line']}"
+            f"GROUP {group_id}: continuous stroke, "
+            f"{len(waypoints)} waypoints"
         )
 
-        actual = self.get_tcp_pose()
+        target_start = waypoints[0]["pose"]
+        target_end = waypoints[-1]["pose"]
 
-        pe, oe, _, _ = pose_errors(target, actual)
+        actual = self.get_tcp_pose()
+        pe, oe, _, _ = pose_errors(target_start, actual)
 
         self.get_logger().info(
-            f"Before MoveIt: "
+            f"Start-point offset: "
             f"{pe * 1000:.2f} mm, "
             f"{math.degrees(oe):.2f} deg"
         )
 
-        trajectory = self.plan_cartesian_segment(target)
+        # One MoveIt Cartesian trajectory for the whole stroke.
+        trajectory = self.plan_cartesian_group(
+            waypoints,
+            group_id
+        )
 
         self.execute_moveit_trajectory(trajectory)
 
         if not self.execute_enabled:
             return
 
-        corrected = self.servo_correct(target)
+        # Servo is used only to trim the endpoint error after
+        # the continuous drawing stroke, not at every CSV point.
+        corrected = self.servo_correct(target_end)
 
         if not corrected:
             raise RuntimeError(
-                "Servo failed to reach waypoint tolerance"
+                f"Servo endpoint correction failed for group {group_id}"
             )
 
         final_pose = self.get_tcp_pose()
-
-        pe, oe, _, _ = pose_errors(target, final_pose)
+        pe, oe, _, _ = pose_errors(target_end, final_pose)
 
         self.get_logger().info(
-            f"Waypoint final error: "
+            f"Group {group_id} endpoint error: "
             f"{pe * 1000:.2f} mm, "
             f"{math.degrees(oe):.2f} deg"
         )
@@ -1149,7 +1173,7 @@ class OpenArmXCSVCircle(Node):
             oe > self.orientation_tolerance
         ):
             raise RuntimeError(
-                "Waypoint final tolerance verification failed"
+                f"Group {group_id} endpoint tolerance verification failed"
             )
 
     # ========================================================
@@ -1232,7 +1256,7 @@ class OpenArmXCSVCircle(Node):
             f"Total waypoints: {total}"
         )
 
-        # 5. Waypoints
+        # 5. Continuous stroke playback
         completed = 0
 
         for group_id, waypoints in groups.items():
@@ -1240,21 +1264,16 @@ class OpenArmXCSVCircle(Node):
                 f"========== GROUP {group_id} =========="
             )
 
-            for index, waypoint in enumerate(
-                waypoints,
-                start=1
-            ):
-                self.process_waypoint(
-                    waypoint,
-                    group_id,
-                    index
-                )
+            self.process_group(
+                group_id,
+                waypoints
+            )
 
-                completed += 1
+            completed += len(waypoints)
 
-                self.get_logger().info(
-                    f"Progress: {completed}/{total}"
-                )
+            self.get_logger().info(
+                f"Progress: {completed}/{total}"
+            )
 
         self.get_logger().info(
             "========== CSV PLAYBACK FINISHED =========="
