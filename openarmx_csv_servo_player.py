@@ -2105,8 +2105,33 @@ def main():
                     "/servo_node/stop_servo",
                     allow_stop=True
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                node.get_logger().error(
+                    f"Servo stop service failed during shutdown: {exc}"
+                )
+
+            if node.stop_requested:
+                # Report the final measured pose only after the active
+                # MoveIt goal has been canceled and Servo has been stopped.
+                # The controller must not receive another CSV waypoint.
+                try:
+                    held_pose = node.get_tcp_pose(timeout=2.0)
+                    node.publish_telemetry(
+                        stage="STOP_HOLD_CONFIRMED",
+                        actual_pose=held_pose,
+                        linear_correction=(0.0, 0.0, 0.0),
+                        angular_correction=(0.0, 0.0, 0.0),
+                        force=True
+                    )
+                    node.get_logger().warning(
+                        "STOP & HOLD confirmed at measured TCP pose: "
+                        f"x={held_pose[0]:.6f}, y={held_pose[1]:.6f}, "
+                        f"z={held_pose[2]:.6f}"
+                    )
+                except Exception as exc:
+                    node.get_logger().error(
+                        f"STOP & HOLD pose confirmation failed: {exc}"
+                    )
 
         node.destroy_node()
 
