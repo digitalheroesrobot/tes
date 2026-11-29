@@ -1670,6 +1670,7 @@ class OpenArmXCSVCircle(Node):
         )
 
         actual = self.get_tcp_pose()
+        self.publish_telemetry(actual_pose=actual, force=True)
 
         pe, oe, _, _ = pose_errors(target, actual)
 
