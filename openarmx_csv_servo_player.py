@@ -611,6 +611,22 @@ class OpenArmXCSVCircle(Node):
 
         total = int(self.telemetry_total)
         completed = int(self.telemetry_completed)
+        servo_pose_delta = None
+        if (
+            self.telemetry_servo_before_pose is not None
+            and self.telemetry_servo_after_pose is not None
+        ):
+            before_pose = tuple(self.telemetry_servo_before_pose)
+            after_pose = tuple(self.telemetry_servo_after_pose)
+            before_q = tuple(before_pose[3:7])
+            after_q = tuple(after_pose[3:7])
+            if sum(a * b for a, b in zip(before_q, after_q)) < 0.0:
+                after_q = tuple(-value for value in after_q)
+            servo_pose_delta = [
+                float(after_pose[i] - before_pose[i]) for i in range(3)
+            ] + [
+                float(after_q[i] - before_q[i]) for i in range(4)
+            ]
         joint_limit_state = {}
         for name in self.joint_names:
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
@@ -664,13 +680,7 @@ class OpenArmXCSVCircle(Node):
                 list(self.telemetry_servo_after_pose)
                 if self.telemetry_servo_after_pose is not None else None
             ),
-            "servo_pose_delta": (
-                [
-                    float(self.telemetry_servo_after_pose[i] - self.telemetry_servo_before_pose[i])
-                    for i in range(3)
-                ] if self.telemetry_servo_before_pose is not None
-                and self.telemetry_servo_after_pose is not None else None
-            ),
+            "servo_pose_delta": servo_pose_delta,
             "last_servo_linear_command_mps": list(self.telemetry_last_linear_command),
             "last_servo_angular_command_rps": list(self.telemetry_last_angular_command),
             "joint_actual_rad": joint_actual,
@@ -1957,6 +1967,11 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_csv_line = int(waypoint["line"])
         self.telemetry_target_pose = tuple(target)
         self.telemetry_joint_target = {}
+        self.telemetry_servo_before_pose = None
+        self.telemetry_servo_after_pose = None
+        self.telemetry_servo_performed = False
+        self.telemetry_last_linear_command = (0.0, 0.0, 0.0)
+        self.telemetry_last_angular_command = (0.0, 0.0, 0.0)
         self.last_trajectory_joint_range = {}
         self.telemetry_fault = None
         self.telemetry_last_error = None
