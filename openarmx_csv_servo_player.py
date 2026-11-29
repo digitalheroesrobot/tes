@@ -2138,6 +2138,13 @@ def main():
                 f"Could not publish failure diagnostics: {telemetry_exc}"
             )
 
+        # Give the ROS middleware time to deliver the final diagnostic
+        # snapshot before this process destroys its telemetry publisher.
+        try:
+            node.spin_wait(0.25)
+        except Exception:
+            pass
+
         node.get_logger().error(f"FATAL: {exc}")
         node.get_logger().error(traceback.format_exc())
         exit_code = 1
