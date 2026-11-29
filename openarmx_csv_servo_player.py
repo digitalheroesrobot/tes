@@ -270,6 +270,8 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_joint_target = {}
         self.telemetry_linear_correction = (0.0, 0.0, 0.0)
         self.telemetry_angular_correction = (0.0, 0.0, 0.0)
+        self.telemetry_fault = None
+        self.telemetry_last_error = None
         self.telemetry_publish_period = 0.10
         self.last_telemetry_publish = 0.0
 
@@ -635,7 +637,9 @@ class OpenArmXCSVCircle(Node):
             "joint_error_rad": joint_error,
             "linear_correction_mps": list(self.telemetry_linear_correction),
             "angular_correction_rps": list(self.telemetry_angular_correction),
-            "servo_status": self.servo_status
+            "servo_status": self.servo_status,
+            "fault": self.telemetry_fault,
+            "last_error": self.telemetry_last_error
         }
         msg = String()
         msg.data = json.dumps(payload, separators=(",", ":"), allow_nan=False)
@@ -981,20 +985,9 @@ class OpenArmXCSVCircle(Node):
                     f"allowed=[{safe_low:.5f}, {safe_high:.5f}]"
                 )
 
-        if violations:
-            raise JointLimitMarginError(
-                "Trajectory rejected by joint_limit_margin: "
-                + " | ".join(violations)
-            )
-
-        self.get_logger().info(
-            f"Trajectory points: {len(trajectory.points)}"
-        )
-
-        self.get_logger().info(
-            f"Trajectory duration: {previous_time:.3f} sec"
-        )
-
+        # Preserve the complete planned range even when validation rejects
+        # the trajectory. The status station needs the offending joint and
+        # its exact allowed interval after planning has stopped.
         self.last_trajectory_joint_range = {
             name: {
                 "min": float(joint_min[name]),
@@ -1002,6 +995,41 @@ class OpenArmXCSVCircle(Node):
             }
             for name in self.joint_names
         }
+
+        if violations:
+            fault_joints = []
+            for name in self.joint_names:
+                low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+                minimum, maximum = joint_min[name], joint_max[name]
+                if minimum < safe_low - 1e-9 or maximum > safe_high + 1e-9:
+                    fault_joints.append({
+                        "joint": name,
+                        "trajectory_min_rad": float(minimum),
+                        "trajectory_max_rad": float(maximum),
+                        "physical_lower_rad": float(low),
+                        "physical_upper_rad": float(high),
+                        "allowed_lower_rad": float(safe_low),
+                        "allowed_upper_rad": float(safe_high),
+                        "lower_excess_rad": float(max(0.0, safe_low - minimum)),
+                        "upper_excess_rad": float(max(0.0, maximum - safe_high)),
+                    })
+            self.telemetry_fault = {
+                "type": "JOINT_LIMIT_MARGIN",
+                "message": "Trajectory rejected by joint_limit_margin: " + " | ".join(violations),
+                "joints": fault_joints,
+            }
+            raise JointLimitMarginError(
+                self.telemetry_fault["message"]
+            )
+
+        self.telemetry_fault = None
+        self.get_logger().info(
+            f"Trajectory points: {len(trajectory.points)}"
+        )
+
+        self.get_logger().info(
+            f"Trajectory duration: {previous_time:.3f} sec"
+        )
 
         self.get_logger().info(
             "=================================================="
@@ -2082,14 +2110,36 @@ def main():
         exit_code = 130
 
     except Exception as exc:
-        node.get_logger().error(
-            f"FATAL: {exc}"
-        )
+        node.telemetry_last_error = str(exc)
+        if node.telemetry_fault is None:
+            node.telemetry_fault = {
+                "type": type(exc).__name__,
+                "message": str(exc),
+                "joints": [],
+            }
+        try:
+            current_pose = node.get_tcp_pose(timeout=2.0)
+        except Exception:
+            current_pose = node.telemetry_actual_pose
+        try:
+            node.publish_telemetry(
+                stage=(
+                    "ERROR_JOINT_LIMIT"
+                    if (node.telemetry_fault or {}).get("type") == "JOINT_LIMIT_MARGIN"
+                    else "ERROR"
+                ),
+                actual_pose=current_pose,
+                linear_correction=(0.0, 0.0, 0.0),
+                angular_correction=(0.0, 0.0, 0.0),
+                force=True
+            )
+        except Exception as telemetry_exc:
+            node.get_logger().error(
+                f"Could not publish failure diagnostics: {telemetry_exc}"
+            )
 
-        node.get_logger().error(
-            traceback.format_exc()
-        )
-
+        node.get_logger().error(f"FATAL: {exc}")
+        node.get_logger().error(traceback.format_exc())
         exit_code = 1
 
     finally:
