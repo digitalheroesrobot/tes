@@ -330,6 +330,9 @@ class OpenArmXCSVCircle(Node):
         # ROS state
         self.joint_state = None
         self.joint_state_received_at = None
+        self.joint_feedback_publishers = []
+        self.joint_feedback_publishers_checked_at = 0.0
+        self.telemetry_command_frame = self.command_frame
 
         self.servo_status = None
         self.servo_status_received_at = None
@@ -565,13 +568,27 @@ class OpenArmXCSVCircle(Node):
             self.telemetry_actual_pose = tuple(float(v) for v in actual_pose)
         if linear_correction is not None:
             self.telemetry_linear_correction = tuple(float(v) for v in linear_correction)
-            if any(abs(float(v)) > 1e-12 for v in linear_correction):
-                self.telemetry_last_linear_command = tuple(float(v) for v in linear_correction)
         if angular_correction is not None:
             self.telemetry_angular_correction = tuple(float(v) for v in angular_correction)
-            if any(abs(float(v)) > 1e-12 for v in angular_correction):
-                self.telemetry_last_angular_command = tuple(float(v) for v in angular_correction)
 
+        joint_feedback_age = None
+        joint_feedback_fresh = False
+        joint_feedback_stamp = None
+        if self.joint_state_received_at is not None:
+            joint_feedback_age = max(0.0, time.monotonic() - self.joint_state_received_at)
+            joint_feedback_fresh = joint_feedback_age <= self.max_feedback_age
+        if now - self.joint_feedback_publishers_checked_at >= 1.0:
+            try:
+                self.joint_feedback_publishers = sorted({
+                    info.node_name
+                    for info in self.get_publishers_info_by_topic("/joint_states")
+                })
+            except Exception:
+                self.joint_feedback_publishers = []
+            self.joint_feedback_publishers_checked_at = now
+        if self.joint_state is not None:
+            stamp = self.joint_state.header.stamp
+            joint_feedback_stamp = f"{int(stamp.sec)}.{int(stamp.nanosec):09d}"
         joint_actual, joint_target, joint_error = {}, {}, {}
         if self.joint_state is not None:
             positions = dict(zip(self.joint_state.name, self.joint_state.position))
@@ -685,7 +702,13 @@ class OpenArmXCSVCircle(Node):
             "servo_pose_delta": servo_pose_delta,
             "last_servo_linear_command_mps": list(self.telemetry_last_linear_command),
             "last_servo_angular_command_rps": list(self.telemetry_last_angular_command),
+            "servo_command_frame": self.telemetry_command_frame,
             "joint_actual_rad": joint_actual,
+            "joint_feedback_topic": "/joint_states",
+            "joint_feedback_age_sec": joint_feedback_age,
+            "joint_feedback_fresh": bool(joint_feedback_fresh),
+            "joint_feedback_stamp": joint_feedback_stamp,
+            "joint_feedback_publishers": list(self.joint_feedback_publishers),
             "joint_target_rad": joint_target,
             "joint_error_rad": joint_error,
             "linear_correction_mps": list(self.telemetry_linear_correction),
@@ -1731,6 +1754,16 @@ class OpenArmXCSVCircle(Node):
         msg.twist.angular.z = angular_command[2]
 
         self.servo_pub.publish(msg)
+        self.telemetry_command_frame = str(self.command_frame)
+        if (
+            any(abs(float(value)) > 1e-12 for value in linear_command)
+            or any(abs(float(value)) > 1e-12 for value in angular_command)
+        ):
+            # Record exactly the non-zero TwistStamped values published to Servo,
+            # expressed in the message's command_frame (not the world-frame input).
+            self.telemetry_last_linear_command = tuple(float(v) for v in linear_command)
+            self.telemetry_last_angular_command = tuple(float(v) for v in angular_command)
+            self.telemetry_servo_command_count += 1
 
     def publish_zero_velocity(self):
         for _ in range(5):
@@ -1913,7 +1946,6 @@ class OpenArmXCSVCircle(Node):
                 self.last_servo_command_time = now
 
                 self.publish_servo_velocity(linear, angular)
-                self.telemetry_servo_command_count += 1
                 self.publish_telemetry(
                     actual_pose=actual_pose,
                     linear_correction=linear,
