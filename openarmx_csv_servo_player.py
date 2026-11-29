@@ -274,6 +274,11 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_last_error = None
         self.telemetry_publish_period = 0.10
         self.last_telemetry_publish = 0.0
+        self.last_trajectory_joint_range = {}
+        self.last_telemetry_payload = None
+        self.fault_history_path = os.path.expanduser(
+            "~/.local/state/openarmx_control_station/fault_history.jsonl"
+        )
 
         # TF
         self.tf_wait_timeout = 15.0
@@ -641,10 +646,33 @@ class OpenArmXCSVCircle(Node):
             "fault": self.telemetry_fault,
             "last_error": self.telemetry_last_error
         }
+        self.last_telemetry_payload = payload
         msg = String()
         msg.data = json.dumps(payload, separators=(",", ":"), allow_nan=False)
         self.telemetry_pub.publish(msg)
         self.last_telemetry_publish = now
+
+    def persist_failure_record(self, traceback_text=""):
+        """Persist the complete final failure snapshot before ROS shutdown."""
+        try:
+            directory = os.path.dirname(self.fault_history_path)
+            os.makedirs(directory, exist_ok=True)
+            record = {
+                "recorded_at": time.time(),
+                "exception_traceback": str(traceback_text),
+                "telemetry": self.last_telemetry_payload or {},
+            }
+            with open(self.fault_history_path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(
+                    record, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+                ) + "\\n")
+            self.get_logger().info(
+                f"Failure diagnostics saved: {self.fault_history_path}"
+            )
+        except Exception as exc:
+            self.get_logger().error(
+                f"Could not persist failure diagnostics: {exc}"
+            )
 
     # ========================================================
     # ROS spinning
@@ -984,6 +1012,17 @@ class OpenArmXCSVCircle(Node):
                     f"{name}: trajectory=[{minimum:.5f}, {maximum:.5f}], "
                     f"allowed=[{safe_low:.5f}, {safe_high:.5f}]"
                 )
+
+        # Preserve the planned endpoint even when validation rejects the
+        # trajectory. This lets Robot Status show PLAN vs ACTUAL for the
+        # rejected segment, not just the min/max envelope.
+        if trajectory.points:
+            self.telemetry_joint_target = {
+                name: float(value)
+                for name, value in zip(
+                    names, trajectory.points[-1].positions
+                )
+            }
 
         # Preserve the complete planned range even when validation rejects
         # the trajectory. The status station needs the offending joint and
@@ -2138,10 +2177,15 @@ def main():
                 f"Could not publish failure diagnostics: {telemetry_exc}"
             )
 
+        # Persist locally before shutdown, independently of whether the GUI
+        # subscriber is connected. The JSONL record contains the full final
+        # telemetry snapshot and traceback for later inspection.
+        node.persist_failure_record(traceback.format_exc())
+
         # Give the ROS middleware time to deliver the final diagnostic
         # snapshot before this process destroys its telemetry publisher.
         try:
-            node.spin_wait(0.25)
+            node.spin_wait(0.75)
         except Exception:
             pass
 
