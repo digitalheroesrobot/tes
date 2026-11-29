@@ -491,6 +491,26 @@ class OpenArmXCSVCircle(Node):
         with open(self.config_path, "r", encoding="utf-8") as stream:
             return self._validate_player_config(json.load(stream))
 
+    @staticmethod
+    def _left_urdf_joint_bounds(joint_name, raw_bounds):
+        """Apply the exact left-arm V10 Xacro joint-limit transform.
+
+        J1: openarmx-limits uses offset=-2.094396, with default reflect=+1.
+        J2: left arm explicitly uses reflect=-1 and offset=-pi/2.
+        J3-J7: the Xacro passes YAML bounds without reflect or offset.
+        """
+        raw_low, raw_high = (float(raw_bounds[0]), float(raw_bounds[1]))
+        if joint_name.endswith("joint1"):
+            offset = -2.094396
+            return raw_low + offset, raw_high + offset
+        if joint_name.endswith("joint2"):
+            reflect = -1.0
+            offset = -math.pi / 2.0
+            first = raw_low * reflect + offset
+            second = raw_high * reflect + offset
+            return min(first, second), max(first, second)
+        return min(raw_low, raw_high), max(raw_low, raw_high)
+
     def _apply_player_config(self, config):
         validated = self._validate_player_config(config)
         self.player_config = validated
@@ -503,9 +523,21 @@ class OpenArmXCSVCircle(Node):
         self.servo_angular_gain = validated["servo_angular_gain"]
         self.max_linear_speed = validated["max_linear_speed"]
         self.max_angular_speed = validated["max_angular_speed"]
-        self.joint_limits = {
+        # JSON config stores the untransformed joint_limits.yaml values.
+        # Convert them into the actual left-arm joint coordinates used by URDF/MoveIt.
+        self.config_joint_limits = {
             name: tuple(bounds) for name, bounds in validated["joint_limits"].items()
         }
+        self.joint_limits = {
+            name: self._left_urdf_joint_bounds(name, bounds)
+            for name, bounds in self.config_joint_limits.items()
+        }
+        self.get_logger().info(
+            "LEFT ARM URDF-ADJUSTED JOINT LIMITS: " + "; ".join(
+                f"{name}=[{bounds[0]:.6f}, {bounds[1]:.6f}] rad"
+                for name, bounds in self.joint_limits.items()
+            )
+        )
 
     def reload_player_config_callback(self, request, response):
         active_stages = {
@@ -652,6 +684,22 @@ class OpenArmXCSVCircle(Node):
             actual = joint_actual.get(name)
             target = joint_target.get(name)
             planned_range = self.last_trajectory_joint_range.get(name, {})
+            trajectory_min = planned_range.get("min")
+            trajectory_max = planned_range.get("max")
+            actual_excess = (
+                max(safe_low - float(actual), float(actual) - safe_high, 0.0)
+                if actual is not None else 0.0
+            )
+            plan_excess_candidates = []
+            if target is not None:
+                plan_excess_candidates.append(
+                    max(safe_low - float(target), float(target) - safe_high, 0.0)
+                )
+            if trajectory_min is not None:
+                plan_excess_candidates.append(max(safe_low - float(trajectory_min), 0.0))
+            if trajectory_max is not None:
+                plan_excess_candidates.append(max(float(trajectory_max) - safe_high, 0.0))
+            plan_excess = max(plan_excess_candidates, default=0.0)
             joint_limit_state[name] = {
                 "physical_lower_rad": low,
                 "physical_upper_rad": high,
@@ -663,8 +711,11 @@ class OpenArmXCSVCircle(Node):
                 "actual_within_safe_range": (
                     None if actual is None else safe_low - 1e-9 <= actual <= safe_high + 1e-9
                 ),
-                "trajectory_min_rad": planned_range.get("min"),
-                "trajectory_max_rad": planned_range.get("max")
+                "trajectory_min_rad": trajectory_min,
+                "trajectory_max_rad": trajectory_max,
+                "actual_limit_excess_rad": actual_excess,
+                "plan_limit_excess_rad": plan_excess,
+                "plan_limit_violation": plan_excess > 1e-6
             }
 
         payload = {
