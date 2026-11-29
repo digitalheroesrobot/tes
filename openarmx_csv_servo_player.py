@@ -275,6 +275,7 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_servo_before_pose = None
         self.telemetry_servo_after_pose = None
         self.telemetry_servo_performed = False
+        self.telemetry_servo_command_count = 0
         self.telemetry_fault = None
         self.telemetry_last_error = None
         self.telemetry_publish_period = 0.10
@@ -672,6 +673,7 @@ class OpenArmXCSVCircle(Node):
             "position_tolerance_m": float(self.position_tolerance),
             "orientation_tolerance_rad": float(self.orientation_tolerance),
             "servo_correction_performed": bool(self.telemetry_servo_performed),
+            "servo_command_count": int(self.telemetry_servo_command_count),
             "servo_before_pose": (
                 list(self.telemetry_servo_before_pose)
                 if self.telemetry_servo_before_pose is not None else None
@@ -1797,6 +1799,7 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_servo_before_pose = None
         self.telemetry_servo_after_pose = None
         self.telemetry_servo_performed = False
+        self.telemetry_servo_command_count = 0
         self.telemetry_last_linear_command = (0.0, 0.0, 0.0)
         self.telemetry_last_angular_command = (0.0, 0.0, 0.0)
         self.publish_telemetry(stage="SERVO_CORRECTION", force=True)
@@ -1809,7 +1812,6 @@ class OpenArmXCSVCircle(Node):
         self.check_joint_state()
         self.telemetry_servo_before_pose = self.get_tcp_pose()
         self.telemetry_actual_pose = tuple(self.telemetry_servo_before_pose)
-        self.telemetry_servo_performed = True
         self.publish_telemetry(
             stage="SERVO_CORRECTION",
             actual_pose=self.telemetry_servo_before_pose,
@@ -1825,6 +1827,12 @@ class OpenArmXCSVCircle(Node):
             self.call_trigger(
                 self.start_servo_client,
                 "/servo_node/start_servo"
+            )
+            self.telemetry_servo_performed = True
+            self.publish_telemetry(
+                stage="SERVO_CORRECTION",
+                actual_pose=self.telemetry_servo_before_pose,
+                force=True
             )
             while rclpy.ok():
                 if self.stop_requested:
@@ -1905,6 +1913,7 @@ class OpenArmXCSVCircle(Node):
                 self.last_servo_command_time = now
 
                 self.publish_servo_velocity(linear, angular)
+                self.telemetry_servo_command_count += 1
                 self.publish_telemetry(
                     actual_pose=actual_pose,
                     linear_correction=linear,
