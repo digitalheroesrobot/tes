@@ -439,9 +439,12 @@ class OpenArmXCSVCircle(Node):
                 position_error = float(pe)
                 orientation_error = float(oe)
                 position_error_xyz = [float(v) for v in pvec]
+                target_q = tuple(self.telemetry_target_pose[3:7])
+                actual_q = tuple(self.telemetry_actual_pose[3:7])
+                if sum(a * b for a, b in zip(target_q, actual_q)) < 0.0:
+                    actual_q = tuple(-v for v in actual_q)
                 quaternion_component_error = [
-                    float(self.telemetry_target_pose[i] - self.telemetry_actual_pose[i])
-                    for i in range(3, 7)
+                    float(target_q[i] - actual_q[i]) for i in range(4)
                 ]
             except Exception:
                 pass
