@@ -32,6 +32,7 @@ import time
 import argparse
 import traceback
 import signal
+import json
 
 from collections import OrderedDict
 
@@ -45,7 +46,7 @@ import tf2_ros
 
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Int8
+from std_msgs.msg import Int8, String
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
@@ -213,6 +214,23 @@ class OpenArmXCSVCircle(Node):
         self.execute_enabled = execute
         self.stop_requested = False
 
+        # Structured telemetry for the control-station status page.
+        self.telemetry_topic = "/openarmx/csv_servo_player/telemetry"
+        self.telemetry_stage = "INITIALIZING"
+        self.telemetry_group_id = None
+        self.telemetry_waypoint_index = 0
+        self.telemetry_csv_index = 0
+        self.telemetry_csv_line = 0
+        self.telemetry_total = 0
+        self.telemetry_completed = 0
+        self.telemetry_target_pose = None
+        self.telemetry_actual_pose = None
+        self.telemetry_joint_target = {}
+        self.telemetry_linear_correction = (0.0, 0.0, 0.0)
+        self.telemetry_angular_correction = (0.0, 0.0, 0.0)
+        self.telemetry_publish_period = 0.10
+        self.last_telemetry_publish = 0.0
+
         # TF
         self.tf_wait_timeout = 15.0
         self.tf_poll_period = 0.02
@@ -310,6 +328,12 @@ class OpenArmXCSVCircle(Node):
             20
         )
 
+        self.telemetry_pub = self.create_publisher(
+            String,
+            self.telemetry_topic,
+            10
+        )
+
         # Servo publisher
         self.servo_pub = self.create_publisher(
             TwistStamped,
@@ -375,6 +399,84 @@ class OpenArmXCSVCircle(Node):
     def servo_status_callback(self, msg):
         self.servo_status = int(msg.data)
         self.servo_status_received_at = time.monotonic()
+
+    def publish_telemetry(
+        self, stage=None, actual_pose=None,
+        linear_correction=None, angular_correction=None, force=False
+    ):
+        """Publish a compact JSON snapshot without blocking robot control."""
+        now = time.monotonic()
+        if not force and now - self.last_telemetry_publish < self.telemetry_publish_period:
+            return
+        if stage is not None:
+            self.telemetry_stage = str(stage)
+        if actual_pose is not None:
+            self.telemetry_actual_pose = tuple(float(v) for v in actual_pose)
+        if linear_correction is not None:
+            self.telemetry_linear_correction = tuple(float(v) for v in linear_correction)
+        if angular_correction is not None:
+            self.telemetry_angular_correction = tuple(float(v) for v in angular_correction)
+
+        joint_actual, joint_target, joint_error = {}, {}, {}
+        if self.joint_state is not None:
+            positions = dict(zip(self.joint_state.name, self.joint_state.position))
+            for name in self.joint_names:
+                if name in positions and math.isfinite(positions[name]):
+                    actual = float(positions[name])
+                    joint_actual[name] = actual
+                    if name in self.telemetry_joint_target:
+                        target = float(self.telemetry_joint_target[name])
+                        joint_target[name] = target
+                        joint_error[name] = target - actual
+
+        position_error = orientation_error = None
+        position_error_xyz = quaternion_component_error = None
+        if self.telemetry_target_pose is not None and self.telemetry_actual_pose is not None:
+            try:
+                pe, oe, pvec, _ = pose_errors(
+                    self.telemetry_target_pose, self.telemetry_actual_pose
+                )
+                position_error = float(pe)
+                orientation_error = float(oe)
+                position_error_xyz = [float(v) for v in pvec]
+                quaternion_component_error = [
+                    float(self.telemetry_target_pose[i] - self.telemetry_actual_pose[i])
+                    for i in range(3, 7)
+                ]
+            except Exception:
+                pass
+
+        total = int(self.telemetry_total)
+        completed = int(self.telemetry_completed)
+        payload = {
+            "timestamp": time.time(),
+            "stage": self.telemetry_stage,
+            "execute_enabled": bool(self.execute_enabled),
+            "csv_path": self.csv_path,
+            "group_id": self.telemetry_group_id,
+            "waypoint_index": int(self.telemetry_waypoint_index),
+            "csv_index": int(self.telemetry_csv_index),
+            "csv_line": int(self.telemetry_csv_line),
+            "completed": completed,
+            "total": total,
+            "progress": 100.0 * completed / total if total else 0.0,
+            "target_pose": list(self.telemetry_target_pose) if self.telemetry_target_pose is not None else None,
+            "actual_pose": list(self.telemetry_actual_pose) if self.telemetry_actual_pose is not None else None,
+            "position_error_m": position_error,
+            "position_error_xyz_m": position_error_xyz,
+            "orientation_error_rad": orientation_error,
+            "quaternion_component_error": quaternion_component_error,
+            "joint_actual_rad": joint_actual,
+            "joint_target_rad": joint_target,
+            "joint_error_rad": joint_error,
+            "linear_correction_mps": list(self.telemetry_linear_correction),
+            "angular_correction_rps": list(self.telemetry_angular_correction),
+            "servo_status": self.servo_status
+        }
+        msg = String()
+        msg.data = json.dumps(payload, separators=(",", ":"), allow_nan=False)
+        self.telemetry_pub.publish(msg)
+        self.last_telemetry_publish = now
 
     # ========================================================
     # ROS spinning
@@ -979,6 +1081,7 @@ class OpenArmXCSVCircle(Node):
             pose = (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
             if all(math.isfinite(value) for value in pose):
                 self.record_actual_pose(pose, force=False)
+                self.publish_telemetry(actual_pose=pose)
         except Exception:
             # Visualization must never interrupt robot execution.
             return
@@ -1403,6 +1506,8 @@ class OpenArmXCSVCircle(Node):
         return tuple(previous[i] + delta[i] for i in range(3))
 
     def servo_correct(self, target_pose):
+        self.telemetry_target_pose = tuple(target_pose)
+        self.publish_telemetry(stage="SERVO_CORRECTION", force=True)
         if not self.execute_enabled:
             self.get_logger().warning(
                 "DRY RUN: Servo correction skipped"
@@ -1459,6 +1564,13 @@ class OpenArmXCSVCircle(Node):
                     orientation_error <= self.orientation_tolerance
                 ):
                     success = True
+                    self.publish_telemetry(
+                        stage="TARGET_REACHED",
+                        actual_pose=actual_pose,
+                        linear_correction=(0.0, 0.0, 0.0),
+                        angular_correction=(0.0, 0.0, 0.0),
+                        force=True
+                    )
                     break
 
                 # Vector saturation preserves direction (unlike per-axis clipping).
@@ -1493,6 +1605,11 @@ class OpenArmXCSVCircle(Node):
                 self.last_servo_command_time = now
 
                 self.publish_servo_velocity(linear, angular)
+                self.publish_telemetry(
+                    actual_pose=actual_pose,
+                    linear_correction=linear,
+                    angular_correction=angular
+                )
 
                 self.spin_wait(period)
 
@@ -1531,6 +1648,13 @@ class OpenArmXCSVCircle(Node):
         waypoint_index
     ):
         target = waypoint["pose"]
+        self.telemetry_group_id = str(group_id)
+        self.telemetry_waypoint_index = int(waypoint_index)
+        self.telemetry_csv_index = self.telemetry_completed + 1
+        self.telemetry_csv_line = int(waypoint["line"])
+        self.telemetry_target_pose = tuple(target)
+        self.telemetry_joint_target = {}
+        self.publish_telemetry(stage="PLANNING", force=True)
 
         self.get_logger().info(
             "================================================"
@@ -1553,10 +1677,25 @@ class OpenArmXCSVCircle(Node):
         )
 
         trajectory = self.plan_cartesian_segment(target)
+        joint_trajectory = trajectory.joint_trajectory
+        if joint_trajectory.points:
+            self.telemetry_joint_target = {
+                name: float(value)
+                for name, value in zip(
+                    joint_trajectory.joint_names,
+                    joint_trajectory.points[-1].positions
+                )
+            }
+        self.publish_telemetry(stage="MOVEIT_EXECUTION", force=True)
 
         self.execute_moveit_trajectory(trajectory)
 
         if not self.execute_enabled:
+            self.publish_telemetry(
+                stage="DRY_RUN_WAYPOINT_PLANNED",
+                actual_pose=self.get_tcp_pose(),
+                force=True
+            )
             return
 
         corrected = self.servo_correct(target)
@@ -1568,6 +1707,13 @@ class OpenArmXCSVCircle(Node):
 
         final_pose = self.get_tcp_pose()
         self.record_actual_pose(final_pose, force=True)
+        self.publish_telemetry(
+            stage="WAYPOINT_COMPLETE",
+            actual_pose=final_pose,
+            linear_correction=(0.0, 0.0, 0.0),
+            angular_correction=(0.0, 0.0, 0.0),
+            force=True
+        )
 
         pe, oe, _, _ = pose_errors(target, final_pose)
 
@@ -1663,6 +1809,14 @@ class OpenArmXCSVCircle(Node):
             len(points)
             for points in groups.values()
         )
+        self.telemetry_total = total
+        self.telemetry_completed = 0
+        self.telemetry_target_pose = None
+        self.publish_telemetry(
+            stage="CSV_LOADED",
+            actual_pose=self.get_tcp_pose(),
+            force=True
+        )
 
         self.get_logger().info(
             f"Total waypoints: {total}"
@@ -1687,11 +1841,22 @@ class OpenArmXCSVCircle(Node):
                 )
 
                 completed += 1
+                self.telemetry_completed = completed
+                self.publish_telemetry(
+                    stage="PLAYBACK_PROGRESS",
+                    actual_pose=self.get_tcp_pose(),
+                    force=True
+                )
 
                 self.get_logger().info(
                     f"Progress: {completed}/{total}"
                 )
 
+        self.publish_telemetry(
+            stage="PLAYBACK_FINISHED",
+            actual_pose=self.get_tcp_pose(),
+            force=True
+        )
         self.get_logger().info(
             "========== CSV PLAYBACK FINISHED =========="
         )
