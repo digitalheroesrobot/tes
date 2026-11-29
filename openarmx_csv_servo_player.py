@@ -1896,6 +1896,9 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_csv_line = int(waypoint["line"])
         self.telemetry_target_pose = tuple(target)
         self.telemetry_joint_target = {}
+        self.last_trajectory_joint_range = {}
+        self.telemetry_fault = None
+        self.telemetry_last_error = None
         self.publish_telemetry(stage="PLANNING", force=True)
 
         self.get_logger().info(
