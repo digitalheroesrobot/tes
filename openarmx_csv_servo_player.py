@@ -55,6 +55,48 @@ from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.srv import GetCartesianPath
 
 
+DEFAULT_PLAYER_CONFIG = {
+    "joint_limit_margin": 0.02,
+    "limit_replan_attempts": 25,
+    "position_tolerance": 0.005,
+    "orientation_tolerance": 0.05235987755982989,
+    "servo_rate": 100,
+    "servo_linear_gain": 0.8,
+    "servo_angular_gain": 0.8,
+    "max_linear_speed": 0.015,
+    "max_angular_speed": 0.08,
+    "joint_limits": {
+        "openarmx_left_joint1": [
+            -1.25,
+            3
+        ],
+        "openarmx_left_joint2": [
+            -1.7,
+            1.7
+        ],
+        "openarmx_left_joint3": [
+            -1.57,
+            1.57
+        ],
+        "openarmx_left_joint4": [
+            0,
+            1.8
+        ],
+        "openarmx_left_joint5": [
+            -1.5,
+            1.5
+        ],
+        "openarmx_left_joint6": [
+            -0.75,
+            0.75
+        ],
+        "openarmx_left_joint7": [
+            -1.4,
+            1.4
+        ]
+    }
+}
+
 class JointLimitMarginError(RuntimeError):
     """Raised when a planned trajectory violates the configured joint safety margin."""
 
@@ -244,22 +286,20 @@ class OpenArmXCSVCircle(Node):
             self
         )
 
-        # Accuracy
-        self.position_tolerance = 0.005
-        self.orientation_tolerance = math.radians(3.0)
+        # Motion and safety settings are loaded from the adjacent JSON file.
+        self.config_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "openarmx_csv_servo_player_config.json"
+        )
+        self.player_config = self._load_player_config()
+        self._apply_player_config(self.player_config)
 
         # Cartesian planning
         self.cartesian_max_step = 0.0025
         self.cartesian_min_fraction = 0.999
         self.max_csv_jump = 0.50
 
-        # Servo
-        self.servo_rate = 100.0
-        self.servo_linear_gain = 0.8
-        self.servo_angular_gain = 0.8
-        # Faster coarse correction; proportional control naturally slows near target.
-        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015"))
-        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08"))
+        # Servo timing and acceleration limits remain internal controller safeguards.
         self.max_correction_time = 15.0
         self.max_linear_acceleration = 0.12
         self.max_angular_acceleration = 0.8
@@ -269,25 +309,9 @@ class OpenArmXCSVCircle(Node):
         # Feedback freshness
         self.max_feedback_age = 0.5
 
-        # Joint limits (rad)
-        self.joint_limits = {
-            self.joint_names[0]: (-1.25, 3.00),
-            self.joint_names[1]: (-1.70, 1.70),
-            self.joint_names[2]: (-1.57, 1.57),
-            self.joint_names[3]: (0.00, 1.80),
-            self.joint_names[4]: (-1.50, 1.50),
-            self.joint_names[5]: (-0.75, 0.75),
-            self.joint_names[6]: (-1.40, 1.40),
-        }
-
-        self.joint_limit_margin = float(
-            os.environ.get("OPENARMX_JOINT_LIMIT_MARGIN", "0.02")
-        )
-        # Alternative Cartesian route search when a candidate violates limits.
-        self.limit_replan_attempts = max(
-            1, int(os.environ.get("OPENARMX_LIMIT_REPLAN_ATTEMPTS", "25"))
-        )
+        # Cartesian route search geometry is intentionally not exposed as a GUI setting.
         self.limit_detour_distances = (0.04, 0.08, 0.12)
+        self.last_trajectory_joint_range = {}
 
         # ROS state
         self.joint_state = None
@@ -369,6 +393,12 @@ class OpenArmXCSVCircle(Node):
             "/servo_node/stop_servo"
         )
 
+        self.config_reload_service = self.create_service(
+            Trigger,
+            "/openarmx/csv_servo_player/reload_config",
+            self.reload_player_config_callback
+        )
+
         # Action
         self.execute_client = ActionClient(
             self,
@@ -383,6 +413,106 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info(
             f"Execution enabled: {self.execute_enabled}"
         )
+
+    @staticmethod
+    def _validate_player_config(config):
+        required = set(DEFAULT_PLAYER_CONFIG)
+        if not isinstance(config, dict) or set(config) != required:
+            present = set(config) if isinstance(config, dict) else set()
+            raise ValueError(
+                f"Invalid config keys. Missing={sorted(required - present)}, "
+                f"extra={sorted(present - required)}"
+            )
+        normalized = dict(config)
+        for key in (
+            "position_tolerance", "orientation_tolerance", "servo_rate",
+            "max_linear_speed", "max_angular_speed"
+        ):
+            value = float(config[key])
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"{key} must be a finite number > 0")
+            normalized[key] = value
+        for key in (
+            "joint_limit_margin", "servo_linear_gain", "servo_angular_gain"
+        ):
+            value = float(config[key])
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{key} must be a finite number >= 0")
+            normalized[key] = value
+        attempts = int(config["limit_replan_attempts"])
+        if attempts < 1 or attempts > 500:
+            raise ValueError("limit_replan_attempts must be between 1 and 500")
+        normalized["limit_replan_attempts"] = attempts
+
+        limits = config["joint_limits"]
+        expected_names = set(DEFAULT_PLAYER_CONFIG["joint_limits"])
+        if not isinstance(limits, dict) or set(limits) != expected_names:
+            raise ValueError("joint_limits must contain exactly left arm joints 1 through 7")
+        margin = normalized["joint_limit_margin"]
+        normalized_limits = {}
+        for name in DEFAULT_PLAYER_CONFIG["joint_limits"]:
+            bounds = limits[name]
+            if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+                raise ValueError(f"{name} must have [lower, upper] bounds")
+            low, high = float(bounds[0]), float(bounds[1])
+            if not math.isfinite(low) or not math.isfinite(high) or low >= high:
+                raise ValueError(f"{name} has invalid bounds [{low}, {high}]")
+            lower_margin = 0.0 if abs(low) <= 1e-9 else margin
+            if lower_margin + margin >= high - low:
+                raise ValueError(f"joint_limit_margin is too large for {name}")
+            normalized_limits[name] = [low, high]
+        normalized["joint_limits"] = normalized_limits
+        return normalized
+
+    def _load_player_config(self):
+        if not os.path.isfile(self.config_path):
+            raise FileNotFoundError(
+                f"Required player configuration file not found: {self.config_path}"
+            )
+        with open(self.config_path, "r", encoding="utf-8") as stream:
+            return self._validate_player_config(json.load(stream))
+
+    def _apply_player_config(self, config):
+        validated = self._validate_player_config(config)
+        self.player_config = validated
+        self.joint_limit_margin = validated["joint_limit_margin"]
+        self.limit_replan_attempts = validated["limit_replan_attempts"]
+        self.position_tolerance = validated["position_tolerance"]
+        self.orientation_tolerance = validated["orientation_tolerance"]
+        self.servo_rate = validated["servo_rate"]
+        self.servo_linear_gain = validated["servo_linear_gain"]
+        self.servo_angular_gain = validated["servo_angular_gain"]
+        self.max_linear_speed = validated["max_linear_speed"]
+        self.max_angular_speed = validated["max_angular_speed"]
+        self.joint_limits = {
+            name: tuple(bounds) for name, bounds in validated["joint_limits"].items()
+        }
+
+    def reload_player_config_callback(self, request, response):
+        if self.telemetry_stage in {"PLANNING", "MOVEIT_EXECUTION", "SERVO_CORRECTION"}:
+            response.success = False
+            response.message = "Stop playback before reloading motion or joint-limit settings."
+            return response
+        try:
+            candidate = self._load_player_config()
+            self._apply_player_config(candidate)
+            self.publish_telemetry(stage="CONFIG_RELOADED", force=True)
+            response.success = True
+            response.message = f"Configuration loaded: {self.config_path}"
+            self.get_logger().info(response.message)
+        except Exception as exc:
+            response.success = False
+            response.message = f"Configuration reload failed: {exc}"
+            self.get_logger().error(response.message)
+        return response
+
+    def effective_joint_bounds(self, joint_name):
+        low, high = self.joint_limits[joint_name]
+        margin = self.joint_limit_margin
+        # A physical lower endpoint of zero is also a valid home position.
+        safe_low = low if abs(low) <= 1e-9 else low + margin
+        safe_high = high - margin
+        return low, high, safe_low, safe_high
 
     # ========================================================
     # ROS callbacks
@@ -451,8 +581,32 @@ class OpenArmXCSVCircle(Node):
 
         total = int(self.telemetry_total)
         completed = int(self.telemetry_completed)
+        joint_limit_state = {}
+        for name in self.joint_names:
+            low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+            actual = joint_actual.get(name)
+            target = joint_target.get(name)
+            planned_range = self.last_trajectory_joint_range.get(name, {})
+            joint_limit_state[name] = {
+                "physical_lower_rad": low,
+                "physical_upper_rad": high,
+                "safe_lower_rad": safe_low,
+                "safe_upper_rad": safe_high,
+                "actual_rad": actual,
+                "target_rad": target,
+                "error_rad": joint_error.get(name),
+                "actual_within_safe_range": (
+                    None if actual is None else safe_low - 1e-9 <= actual <= safe_high + 1e-9
+                ),
+                "trajectory_min_rad": planned_range.get("min"),
+                "trajectory_max_rad": planned_range.get("max")
+            }
+
         payload = {
             "timestamp": time.time(),
+            "config_path": self.config_path,
+            "config": self.player_config,
+            "joint_limit_state": joint_limit_state,
             "stage": self.telemetry_stage,
             "execute_enabled": bool(self.execute_enabled),
             "csv_path": self.csv_path,
@@ -788,10 +942,7 @@ class OpenArmXCSVCircle(Node):
         )
 
         for name in self.joint_names:
-            low, high = self.joint_limits[name]
-
-            safe_low = low + self.joint_limit_margin
-            safe_high = high - self.joint_limit_margin
+            low, high, safe_low, safe_high = self.effective_joint_bounds(name)
 
             minimum = joint_min[name]
             maximum = joint_max[name]
@@ -835,6 +986,14 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info(
             f"Trajectory duration: {previous_time:.3f} sec"
         )
+
+        self.last_trajectory_joint_range = {
+            name: {
+                "min": float(joint_min[name]),
+                "max": float(joint_max[name])
+            }
+            for name in self.joint_names
+        }
 
         self.get_logger().info(
             "=================================================="
