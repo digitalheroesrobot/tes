@@ -533,8 +533,10 @@ class OpenArmXCSVCircle(Node):
             for name, bounds in self.config_joint_limits.items()
         }
         self.get_logger().info(
-            "LEFT ARM URDF-ADJUSTED JOINT LIMITS: " + "; ".join(
-                f"{name}=[{bounds[0]:.6f}, {bounds[1]:.6f}] rad"
+            "LEFT ARM JOINT LIMITS (RAW YAML -> URDF/MOVEIT): " + "; ".join(
+                f"{name} raw=[{self.config_joint_limits[name][0]:.6f}, "
+                f"{self.config_joint_limits[name][1]:.6f}] -> "
+                f"urdf=[{bounds[0]:.6f}, {bounds[1]:.6f}] rad"
                 for name, bounds in self.joint_limits.items()
             )
         )
