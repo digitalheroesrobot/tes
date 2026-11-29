@@ -276,6 +276,7 @@ class OpenArmXCSVCircle(Node):
         self.last_telemetry_publish = 0.0
         self.last_trajectory_joint_range = {}
         self.last_telemetry_payload = None
+        self.telemetry_recent_samples = []
         self.fault_history_path = os.path.expanduser(
             "~/.local/state/openarmx_control_station/fault_history.jsonl"
         )
@@ -647,6 +648,9 @@ class OpenArmXCSVCircle(Node):
             "last_error": self.telemetry_last_error
         }
         self.last_telemetry_payload = payload
+        self.telemetry_recent_samples.append(payload)
+        if len(self.telemetry_recent_samples) > 300:
+            del self.telemetry_recent_samples[:-300]
         msg = String()
         msg.data = json.dumps(payload, separators=(",", ":"), allow_nan=False)
         self.telemetry_pub.publish(msg)
@@ -661,11 +665,12 @@ class OpenArmXCSVCircle(Node):
                 "recorded_at": time.time(),
                 "exception_traceback": str(traceback_text),
                 "telemetry": self.last_telemetry_payload or {},
+                "recent_telemetry": self.telemetry_recent_samples,
             }
             with open(self.fault_history_path, "a", encoding="utf-8") as stream:
                 stream.write(json.dumps(
                     record, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-                ) + "\\n")
+                ) + "\n")
             self.get_logger().info(
                 f"Failure diagnostics saved: {self.fault_history_path}"
             )
