@@ -413,6 +413,7 @@ class OpenArmXCSVCircle(Node):
         self.get_logger().info(
             f"Execution enabled: {self.execute_enabled}"
         )
+        self.publish_telemetry(stage="CONFIG_LOADED", force=True)
 
     @staticmethod
     def _validate_player_config(config):
@@ -525,6 +526,7 @@ class OpenArmXCSVCircle(Node):
     def joint_state_callback(self, msg):
         self.joint_state = msg
         self.joint_state_received_at = time.monotonic()
+        self.publish_telemetry()
 
     def servo_status_callback(self, msg):
         self.servo_status = int(msg.data)
@@ -650,6 +652,7 @@ class OpenArmXCSVCircle(Node):
                     max(0.0, end_time - time.monotonic())
                 )
             )
+            self._sample_actual_pose_nonblocking()
 
     def wait_future(self, future, timeout, description, check_stop=True):
         start = time.monotonic()
