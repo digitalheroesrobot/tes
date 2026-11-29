@@ -273,6 +273,7 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_last_linear_command = (0.0, 0.0, 0.0)
         self.telemetry_last_angular_command = (0.0, 0.0, 0.0)
         self.telemetry_servo_before_pose = None
+        self.telemetry_servo_current_pose = None
         self.telemetry_servo_after_pose = None
         self.telemetry_servo_performed = False
         self.telemetry_servo_command_count = 0
@@ -694,6 +695,10 @@ class OpenArmXCSVCircle(Node):
             "servo_before_pose": (
                 list(self.telemetry_servo_before_pose)
                 if self.telemetry_servo_before_pose is not None else None
+            ),
+            "servo_current_pose": (
+                list(self.telemetry_servo_current_pose)
+                if self.telemetry_servo_current_pose is not None else None
             ),
             "servo_after_pose": (
                 list(self.telemetry_servo_after_pose)
@@ -1830,6 +1835,7 @@ class OpenArmXCSVCircle(Node):
     def servo_correct(self, target_pose):
         self.telemetry_target_pose = tuple(target_pose)
         self.telemetry_servo_before_pose = None
+        self.telemetry_servo_current_pose = None
         self.telemetry_servo_after_pose = None
         self.telemetry_servo_performed = False
         self.telemetry_servo_command_count = 0
@@ -1844,6 +1850,7 @@ class OpenArmXCSVCircle(Node):
 
         self.check_joint_state()
         self.telemetry_servo_before_pose = self.get_tcp_pose()
+        self.telemetry_servo_current_pose = tuple(self.telemetry_servo_before_pose)
         self.telemetry_actual_pose = tuple(self.telemetry_servo_before_pose)
         self.publish_telemetry(
             stage="SERVO_CORRECTION",
@@ -1889,6 +1896,7 @@ class OpenArmXCSVCircle(Node):
                 ) = pose_errors(target_pose, actual_pose)
 
                 self.record_actual_pose(actual_pose)
+                self.telemetry_servo_current_pose = tuple(actual_pose)
 
                 now = time.monotonic()
                 if now - self.last_servo_log >= self.servo_log_period:
@@ -1980,6 +1988,7 @@ class OpenArmXCSVCircle(Node):
 
             try:
                 self.telemetry_servo_after_pose = self.get_tcp_pose(timeout=2.0)
+                self.telemetry_servo_current_pose = tuple(self.telemetry_servo_after_pose)
                 self.telemetry_actual_pose = tuple(self.telemetry_servo_after_pose)
                 self.publish_telemetry(
                     stage="SERVO_CORRECTION_COMPLETE",
@@ -2009,6 +2018,7 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_target_pose = tuple(target)
         self.telemetry_joint_target = {}
         self.telemetry_servo_before_pose = None
+        self.telemetry_servo_current_pose = None
         self.telemetry_servo_after_pose = None
         self.telemetry_servo_performed = False
         self.telemetry_servo_command_count = 0
