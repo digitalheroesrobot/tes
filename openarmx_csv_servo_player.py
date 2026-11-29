@@ -1979,6 +1979,7 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_servo_before_pose = None
         self.telemetry_servo_after_pose = None
         self.telemetry_servo_performed = False
+        self.telemetry_servo_command_count = 0
         self.telemetry_last_linear_command = (0.0, 0.0, 0.0)
         self.telemetry_last_angular_command = (0.0, 0.0, 0.0)
         self.last_trajectory_joint_range = {}
