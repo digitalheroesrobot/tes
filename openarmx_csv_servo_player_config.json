@@ -1,5 +1,4 @@
 {
-    "_comment": "OpenArmX CSV Servo Player runtime configuration. Joint angles are radians; tolerances are meters/radians; speeds are m/s and rad/s.",
     "joint_limit_margin": 0.02,
     "limit_replan_attempts": 25,
     "position_tolerance": 0.005,
