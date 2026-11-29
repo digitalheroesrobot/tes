@@ -490,7 +490,12 @@ class OpenArmXCSVCircle(Node):
         }
 
     def reload_player_config_callback(self, request, response):
-        if self.telemetry_stage in {"PLANNING", "MOVEIT_EXECUTION", "SERVO_CORRECTION"}:
+        active_stages = {
+            "PLANNING", "MOVEIT_EXECUTION", "SERVO_CORRECTION",
+            "TARGET_REACHED", "WAYPOINT_COMPLETE",
+            "DRY_RUN_WAYPOINT_PLANNED", "PLAYBACK_PROGRESS"
+        }
+        if self.telemetry_stage in active_stages:
             response.success = False
             response.message = "Stop playback before reloading motion or joint-limit settings."
             return response
