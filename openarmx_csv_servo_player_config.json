@@ -1,5 +1,5 @@
 {
-    "joint_limit_margin": 0.02,
+    "joint_limit_margin": 0.001,
     "limit_replan_attempts": 25,
     "position_tolerance": 0.005,
     "orientation_tolerance": 0.05235987755982989,
