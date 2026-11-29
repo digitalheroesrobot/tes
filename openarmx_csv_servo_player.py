@@ -270,6 +270,11 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_joint_target = {}
         self.telemetry_linear_correction = (0.0, 0.0, 0.0)
         self.telemetry_angular_correction = (0.0, 0.0, 0.0)
+        self.telemetry_last_linear_command = (0.0, 0.0, 0.0)
+        self.telemetry_last_angular_command = (0.0, 0.0, 0.0)
+        self.telemetry_servo_before_pose = None
+        self.telemetry_servo_after_pose = None
+        self.telemetry_servo_performed = False
         self.telemetry_fault = None
         self.telemetry_last_error = None
         self.telemetry_publish_period = 0.10
@@ -559,8 +564,12 @@ class OpenArmXCSVCircle(Node):
             self.telemetry_actual_pose = tuple(float(v) for v in actual_pose)
         if linear_correction is not None:
             self.telemetry_linear_correction = tuple(float(v) for v in linear_correction)
+            if any(abs(float(v)) > 1e-12 for v in linear_correction):
+                self.telemetry_last_linear_command = tuple(float(v) for v in linear_correction)
         if angular_correction is not None:
             self.telemetry_angular_correction = tuple(float(v) for v in angular_correction)
+            if any(abs(float(v)) > 1e-12 for v in angular_correction):
+                self.telemetry_last_angular_command = tuple(float(v) for v in angular_correction)
 
         joint_actual, joint_target, joint_error = {}, {}, {}
         if self.joint_state is not None:
@@ -583,13 +592,19 @@ class OpenArmXCSVCircle(Node):
                 )
                 position_error = float(pe)
                 orientation_error = float(oe)
-                position_error_xyz = [float(v) for v in pvec]
+                # Signed error convention for operator diagnostics:
+                # positive means the actual TCP is beyond the target coordinate;
+                # negative means it has not reached the target coordinate.
+                position_error_xyz = [
+                    float(self.telemetry_actual_pose[i] - self.telemetry_target_pose[i])
+                    for i in range(3)
+                ]
                 target_q = tuple(self.telemetry_target_pose[3:7])
                 actual_q = tuple(self.telemetry_actual_pose[3:7])
                 if sum(a * b for a, b in zip(target_q, actual_q)) < 0.0:
                     actual_q = tuple(-v for v in actual_q)
                 quaternion_component_error = [
-                    float(target_q[i] - actual_q[i]) for i in range(4)
+                    float(actual_q[i] - target_q[i]) for i in range(4)
                 ]
             except Exception:
                 pass
@@ -638,6 +653,26 @@ class OpenArmXCSVCircle(Node):
             "position_error_xyz_m": position_error_xyz,
             "orientation_error_rad": orientation_error,
             "quaternion_component_error": quaternion_component_error,
+            "position_tolerance_m": float(self.position_tolerance),
+            "orientation_tolerance_rad": float(self.orientation_tolerance),
+            "servo_correction_performed": bool(self.telemetry_servo_performed),
+            "servo_before_pose": (
+                list(self.telemetry_servo_before_pose)
+                if self.telemetry_servo_before_pose is not None else None
+            ),
+            "servo_after_pose": (
+                list(self.telemetry_servo_after_pose)
+                if self.telemetry_servo_after_pose is not None else None
+            ),
+            "servo_pose_delta": (
+                [
+                    float(self.telemetry_servo_after_pose[i] - self.telemetry_servo_before_pose[i])
+                    for i in range(3)
+                ] if self.telemetry_servo_before_pose is not None
+                and self.telemetry_servo_after_pose is not None else None
+            ),
+            "last_servo_linear_command_mps": list(self.telemetry_last_linear_command),
+            "last_servo_angular_command_rps": list(self.telemetry_last_angular_command),
             "joint_actual_rad": joint_actual,
             "joint_target_rad": joint_target,
             "joint_error_rad": joint_error,
@@ -1749,6 +1784,11 @@ class OpenArmXCSVCircle(Node):
 
     def servo_correct(self, target_pose):
         self.telemetry_target_pose = tuple(target_pose)
+        self.telemetry_servo_before_pose = None
+        self.telemetry_servo_after_pose = None
+        self.telemetry_servo_performed = False
+        self.telemetry_last_linear_command = (0.0, 0.0, 0.0)
+        self.telemetry_last_angular_command = (0.0, 0.0, 0.0)
         self.publish_telemetry(stage="SERVO_CORRECTION", force=True)
         if not self.execute_enabled:
             self.get_logger().warning(
@@ -1757,6 +1797,14 @@ class OpenArmXCSVCircle(Node):
             return False
 
         self.check_joint_state()
+        self.telemetry_servo_before_pose = self.get_tcp_pose()
+        self.telemetry_actual_pose = tuple(self.telemetry_servo_before_pose)
+        self.telemetry_servo_performed = True
+        self.publish_telemetry(
+            stage="SERVO_CORRECTION",
+            actual_pose=self.telemetry_servo_before_pose,
+            force=True
+        )
 
         start_time = time.monotonic()
         period = 1.0 / self.servo_rate
@@ -1877,6 +1925,19 @@ class OpenArmXCSVCircle(Node):
             except Exception as exc:
                 self.get_logger().error(
                     f"Servo stop failed: {exc}"
+                )
+
+            try:
+                self.telemetry_servo_after_pose = self.get_tcp_pose(timeout=2.0)
+                self.telemetry_actual_pose = tuple(self.telemetry_servo_after_pose)
+                self.publish_telemetry(
+                    stage="SERVO_CORRECTION_COMPLETE",
+                    actual_pose=self.telemetry_servo_after_pose,
+                    force=True
+                )
+            except Exception as exc:
+                self.get_logger().error(
+                    f"Could not capture post-Servo TCP pose: {exc}"
                 )
 
     # ========================================================
