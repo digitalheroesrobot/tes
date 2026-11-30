@@ -66,6 +66,7 @@ PLAYER_JOINT_NAMES = tuple(
 
 REQUIRED_PLAYER_CONFIG_KEYS = frozenset({
     "joint_limit_margin",
+    "joint_limit_tolerance",
     "limit_replan_attempts",
     "position_tolerance",
     "orientation_tolerance",
@@ -466,7 +467,8 @@ class OpenArmXCSVCircle(Node):
                 raise ValueError(f"{key} must be a finite number > 0")
             normalized[key] = value
         for key in (
-            "joint_limit_margin", "servo_linear_gain", "servo_angular_gain"
+            "joint_limit_margin", "joint_limit_tolerance",
+            "servo_linear_gain", "servo_angular_gain"
         ):
             value = float(config[key])
             if not math.isfinite(value) or value < 0.0:
@@ -523,6 +525,7 @@ class OpenArmXCSVCircle(Node):
         validated = self._validate_player_config(config)
         self.player_config = validated
         self.joint_limit_margin = validated["joint_limit_margin"]
+        self.joint_limit_tolerance = validated["joint_limit_tolerance"]
         self.limit_replan_attempts = validated["limit_replan_attempts"]
         self.position_tolerance = validated["position_tolerance"]
         self.orientation_tolerance = validated["orientation_tolerance"]
@@ -1353,9 +1356,13 @@ class OpenArmXCSVCircle(Node):
             minimum = joint_min[name]
             maximum = joint_max[name]
 
+            # Keep the configured endpoint inclusive.  The tolerance only
+            # absorbs floating-point/IK numerical noise; it does not enlarge
+            # the physical or configured joint range for control.
+            tolerance = self.joint_limit_tolerance
             violation = (
-                minimum < safe_low
-                or maximum > safe_high
+                minimum < safe_low - tolerance
+                or maximum > safe_high + tolerance
             )
 
             status = (
@@ -1406,7 +1413,8 @@ class OpenArmXCSVCircle(Node):
             for name in self.joint_names:
                 low, high, safe_low, safe_high = self.effective_joint_bounds(name)
                 minimum, maximum = joint_min[name], joint_max[name]
-                if minimum < safe_low - 1e-9 or maximum > safe_high + 1e-9:
+                tolerance = self.joint_limit_tolerance
+                if minimum < safe_low - tolerance or maximum > safe_high + tolerance:
                     fault_joints.append({
                         "joint": name,
                         "trajectory_min_rad": float(minimum),
