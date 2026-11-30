@@ -285,6 +285,7 @@ class OpenArmXCSVCircle(Node):
         # values only; they never participate in motion commands.
         self.telemetry_execution_trajectory = ()
         self.telemetry_execution_started_monotonic = None
+        self.telemetry_execution_started_ros_sec = None
         self.telemetry_execution_finished_monotonic = None
         self.telemetry_execution_duration_sec = None
         self.last_trajectory_joint_range = {}
@@ -821,6 +822,23 @@ class OpenArmXCSVCircle(Node):
             except Exception:
                 pass
 
+        desired_sample_stamp_sec = None
+        joint_state_vs_desired_stamp_delta_sec = None
+        if (
+            self.telemetry_execution_started_ros_sec is not None
+            and execution_elapsed is not None
+        ):
+            desired_sample_stamp_sec = (
+                float(self.telemetry_execution_started_ros_sec)
+                + float(execution_elapsed)
+            )
+            if joint_state_source_stamp is not None:
+                # Positive means the JointState sample timestamp is newer than
+                # the trajectory DESIRED(t) sample time; negative means older.
+                joint_state_vs_desired_stamp_delta_sec = (
+                    float(joint_state_source_stamp) - desired_sample_stamp_sec
+                )
+
         total = int(self.telemetry_total)
         completed = int(self.telemetry_completed)
         servo_pose_delta = None
@@ -965,6 +983,8 @@ class OpenArmXCSVCircle(Node):
             ),
             "trajectory_execution_elapsed_sec": execution_elapsed,
             "trajectory_execution_duration_sec": self.telemetry_execution_duration_sec,
+            "trajectory_desired_stamp_sec": desired_sample_stamp_sec,
+            "joint_state_vs_desired_stamp_delta_sec": joint_state_vs_desired_stamp_delta_sec,
             "trajectory_interpolation_excess_age_sec": desired_age,
             "joint_error_rad": joint_error,
             "linear_correction_mps": list(self.telemetry_linear_correction),
@@ -2022,6 +2042,12 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_execution_duration_sec = (
             float(points[-1][0]) if points else None
         )
+        # Capture ROS clock time at trajectory start so the observation worker
+        # can compare the interpolated DESIRED(t) sample with JointState.header.stamp.
+        # This timestamp is diagnostic only and never feeds the motion controller.
+        self.telemetry_execution_started_ros_sec = (
+            float(self.get_clock().now().nanoseconds) / 1e9
+        )
         self.telemetry_execution_started_monotonic = time.monotonic()
         self.telemetry_execution_finished_monotonic = None
         self.publish_telemetry(stage="MOVEIT_EXECUTION", force=True)
@@ -2405,6 +2431,11 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_csv_line = int(waypoint["line"])
         self.telemetry_target_pose = tuple(target)
         self.telemetry_joint_target = {}
+        self.telemetry_execution_trajectory = ()
+        self.telemetry_execution_started_monotonic = None
+        self.telemetry_execution_started_ros_sec = None
+        self.telemetry_execution_finished_monotonic = None
+        self.telemetry_execution_duration_sec = None
         self.telemetry_servo_before_pose = None
         self.telemetry_servo_current_pose = None
         self.telemetry_servo_after_pose = None
