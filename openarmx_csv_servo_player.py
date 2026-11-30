@@ -34,6 +34,7 @@ import argparse
 import traceback
 import signal
 import json
+import threading
 
 from collections import OrderedDict
 
@@ -282,8 +283,24 @@ class OpenArmXCSVCircle(Node):
         self.telemetry_servo_command_count = 0
         self.telemetry_fault = None
         self.telemetry_last_error = None
+        # Telemetry is deliberately isolated from the motion path.  The
+        # control thread only updates lightweight state and wakes this worker;
+        # JSON construction, TF-at-stamp analysis, publisher discovery and ROS
+        # telemetry publication run in this background thread.
         self.telemetry_publish_period = 0.10
         self.last_telemetry_publish = 0.0
+        self.telemetry_force_pending = False
+        self.telemetry_worker_stop = threading.Event()
+        self.telemetry_worker_wakeup = threading.Event()
+        self.telemetry_worker_thread = None
+        self.telemetry_sequence = 0
+
+        # Time-aligned trajectory analysis.  These fields contain plain Python
+        # values only; they never participate in motion commands.
+        self.telemetry_execution_trajectory = ()
+        self.telemetry_execution_started_monotonic = None
+        self.telemetry_execution_finished_monotonic = None
+        self.telemetry_execution_duration_sec = None
         self.last_trajectory_joint_range = {}
         self.last_telemetry_payload = None
         self.telemetry_recent_samples = []
@@ -429,6 +446,16 @@ class OpenArmXCSVCircle(Node):
             self.telemetry_topic,
             10
         )
+
+        # Start telemetry publication independently from the robot-control
+        # loop.  This worker never sends motion commands and never calls
+        # MoveIt/Servo services or actions.
+        self.telemetry_worker_thread = threading.Thread(
+            target=self._telemetry_worker,
+            name="openarmx-telemetry-worker",
+            daemon=True,
+        )
+        self.telemetry_worker_thread.start()
 
         # Servo publisher
         self.servo_pub = self.create_publisher(
@@ -654,10 +681,7 @@ class OpenArmXCSVCircle(Node):
         self, stage=None, actual_pose=None,
         linear_correction=None, angular_correction=None, force=False
     ):
-        """Publish a compact JSON snapshot without blocking robot control."""
-        now = time.monotonic()
-        if not force and now - self.last_telemetry_publish < self.telemetry_publish_period:
-            return
+        """Update telemetry state only; publication is handled off the motion path."""
         if stage is not None:
             self.telemetry_stage = str(stage)
         if actual_pose is not None:
@@ -666,6 +690,84 @@ class OpenArmXCSVCircle(Node):
             self.telemetry_linear_correction = tuple(float(v) for v in linear_correction)
         if angular_correction is not None:
             self.telemetry_angular_correction = tuple(float(v) for v in angular_correction)
+        if force:
+            self.telemetry_force_pending = True
+        self.telemetry_worker_wakeup.set()
+
+    def _interpolate_trajectory(self, elapsed_sec):
+        points = self.telemetry_execution_trajectory
+        if not points:
+            return None, None
+        if elapsed_sec <= points[0][0]:
+            return dict(zip(self.joint_names, points[0][1])), 0.0
+        if elapsed_sec >= points[-1][0]:
+            return dict(zip(self.joint_names, points[-1][1])), float(elapsed_sec - points[-1][0])
+        for index in range(1, len(points)):
+            t0, p0 = points[index - 1]
+            t1, p1 = points[index]
+            if elapsed_sec <= t1:
+                span = max(1e-12, t1 - t0)
+                alpha = max(0.0, min(1.0, (elapsed_sec - t0) / span))
+                values = [
+                    float(a + alpha * (b - a))
+                    for a, b in zip(p0, p1)
+                ]
+                return dict(zip(self.joint_names, values)), 0.0
+        return dict(zip(self.joint_names, points[-1][1])), 0.0
+
+    def _lookup_tcp_at_stamp(self, stamp_sec):
+        if stamp_sec is None or stamp_sec <= 0.0:
+            return None, None, False
+        try:
+            stamp = Time(nanoseconds=int(stamp_sec * 1e9))
+            if not self.tf_buffer.can_transform(
+                self.base_frame, self.tcp_link, stamp
+            ):
+                return None, None, False
+            transform = self.tf_buffer.lookup_transform(
+                self.base_frame, self.tcp_link, stamp
+            )
+            p = transform.transform.translation
+            q = transform.transform.rotation
+            pose = (
+                float(p.x), float(p.y), float(p.z),
+                float(q.x), float(q.y), float(q.z), float(q.w)
+            )
+            if not all(math.isfinite(v) for v in pose):
+                return None, None, False
+            tf_stamp = transform.header.stamp
+            tf_stamp_sec = float(tf_stamp.sec) + float(tf_stamp.nanosec) / 1e9
+            return pose, tf_stamp_sec, True
+        except Exception:
+            return None, None, False
+
+    def _telemetry_worker(self):
+        while not self.telemetry_worker_stop.is_set():
+            now = time.monotonic()
+            force = bool(self.telemetry_force_pending)
+            due = now - self.last_telemetry_publish >= self.telemetry_publish_period
+            if force or due:
+                self.telemetry_force_pending = False
+                try:
+                    self._build_and_publish_telemetry()
+                except Exception as exc:
+                    # Telemetry must never terminate or interfere with motion.
+                    try:
+                        self.get_logger().warning(
+                            f"Telemetry worker error (motion path unaffected): {exc}"
+                        )
+                    except Exception:
+                        pass
+            wait_time = 0.01 if force else min(
+                0.05,
+                max(0.005, self.telemetry_publish_period - (time.monotonic() - self.last_telemetry_publish))
+            )
+            self.telemetry_worker_wakeup.wait(wait_time)
+            self.telemetry_worker_wakeup.clear()
+
+    def _build_and_publish_telemetry(self):
+        """Build/publish one analysis snapshot outside the motion-control path."""
+        now = time.monotonic()
 
         joint_feedback_age = None
         joint_feedback_fresh = False
@@ -673,36 +775,83 @@ class OpenArmXCSVCircle(Node):
         if self.joint_state_received_at is not None:
             joint_feedback_age = max(0.0, time.monotonic() - self.joint_state_received_at)
             joint_feedback_fresh = joint_feedback_age <= self.max_feedback_age
-        if now - self.joint_feedback_publishers_checked_at >= 1.0:
-            try:
-                self.joint_feedback_publishers = sorted({
-                    info.node_name
-                    for info in self.get_publishers_info_by_topic("/joint_states")
-                })
-            except Exception:
-                self.joint_feedback_publishers = []
-            self.joint_feedback_publishers_checked_at = now
+        # Deliberately do not query the ROS graph from the telemetry worker.
+        # Publisher discovery can create DDS graph traffic; source freshness is
+        # sufficient for this observation contract and keeps monitoring isolated
+        # from robot-control communications.
+        self.joint_feedback_publishers = []
         if self.joint_state is not None:
             stamp = self.joint_state.header.stamp
             joint_feedback_stamp = f"{int(stamp.sec)}.{int(stamp.nanosec):09d}"
         joint_actual, joint_target, joint_error = {}, {}, {}
+        joint_actual_velocity = {}
+        joint_effort = {}
+        joint_desired = {}
+        joint_tracking_error = {}
+        joint_goal_error = {}
+        joint_state_source_stamp = None
         if self.joint_state is not None:
             positions = dict(zip(self.joint_state.name, self.joint_state.position))
+            velocities = dict(zip(self.joint_state.name, self.joint_state.velocity))
+            efforts = dict(zip(self.joint_state.name, self.joint_state.effort))
+            stamp = self.joint_state.header.stamp
+            joint_state_source_stamp = float(stamp.sec) + float(stamp.nanosec) / 1e9
             for name in self.joint_names:
                 if name in positions and math.isfinite(positions[name]):
                     actual = float(positions[name])
                     joint_actual[name] = actual
-                    if name in self.telemetry_joint_target:
-                        target = float(self.telemetry_joint_target[name])
-                        joint_target[name] = target
-                        joint_error[name] = target - actual
+                    if name in velocities and math.isfinite(velocities[name]):
+                        joint_actual_velocity[name] = float(velocities[name])
+                    if name in efforts and math.isfinite(efforts[name]):
+                        joint_effort[name] = float(efforts[name])
+
+        desired_joint, desired_age = self._interpolate_trajectory(
+            0.0 if self.telemetry_execution_started_monotonic is None
+            else max(0.0, time.monotonic() - self.telemetry_execution_started_monotonic)
+        )
+        if desired_joint is not None:
+            joint_desired = desired_joint
+        else:
+            joint_desired = dict(self.telemetry_joint_target)
+
+        for name in self.joint_names:
+            actual = joint_actual.get(name)
+            desired = joint_desired.get(name)
+            goal = self.telemetry_joint_target.get(name)
+            if actual is not None and desired is not None:
+                joint_tracking_error[name] = float(desired - actual)
+            if actual is not None and goal is not None:
+                joint_goal_error[name] = float(goal - actual)
+            if name in joint_desired:
+                joint_target[name] = float(joint_desired[name])
+                if name in joint_tracking_error:
+                    joint_error[name] = float(joint_tracking_error[name])
 
         position_error = orientation_error = None
         position_error_xyz = quaternion_component_error = None
-        if self.telemetry_target_pose is not None and self.telemetry_actual_pose is not None:
+        synchronized_tcp_pose = None
+        synchronized_tf_stamp = None
+        synchronized_tf_age = None
+        synchronized_tf_available = False
+        if joint_state_source_stamp is not None:
+            (
+                synchronized_tcp_pose,
+                synchronized_tf_stamp,
+                synchronized_tf_available,
+            ) = self._lookup_tcp_at_stamp(joint_state_source_stamp)
+            if synchronized_tf_available:
+                synchronized_tf_age = max(
+                    0.0, time.time() - synchronized_tf_stamp
+                )
+        analysis_actual_pose = (
+            synchronized_tcp_pose
+            if synchronized_tf_available
+            else self.telemetry_actual_pose
+        )
+        if self.telemetry_target_pose is not None and analysis_actual_pose is not None:
             try:
                 pe, oe, pvec, _ = pose_errors(
-                    self.telemetry_target_pose, self.telemetry_actual_pose
+                    self.telemetry_target_pose, analysis_actual_pose
                 )
                 position_error = float(pe)
                 orientation_error = float(oe)
@@ -710,11 +859,11 @@ class OpenArmXCSVCircle(Node):
                 # positive means the actual TCP is beyond the target coordinate;
                 # negative means it has not reached the target coordinate.
                 position_error_xyz = [
-                    float(self.telemetry_actual_pose[i] - self.telemetry_target_pose[i])
+                    float(analysis_actual_pose[i] - self.telemetry_target_pose[i])
                     for i in range(3)
                 ]
                 target_q = tuple(self.telemetry_target_pose[3:7])
-                actual_q = tuple(self.telemetry_actual_pose[3:7])
+                actual_q = tuple(analysis_actual_pose[3:7])
                 if sum(a * b for a, b in zip(target_q, actual_q)) < 0.0:
                     actual_q = tuple(-v for v in actual_q)
                 quaternion_component_error = [
@@ -742,8 +891,29 @@ class OpenArmXCSVCircle(Node):
                 float(after_q[i] - before_q[i]) for i in range(4)
             ]
         joint_limit_state = {}
+        joint_limit_analysis = {}
+        limit_transforms = {
+            self.joint_names[0]: (1.0, -2.094396),
+            self.joint_names[1]: (-1.0, -math.pi / 2.0),
+        }
         for name in self.joint_names:
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+            configured_bounds = self.player_config.get("joint_limits", {}).get(name)
+            if isinstance(configured_bounds, (list, tuple)) and len(configured_bounds) == 2:
+                reflect, offset = limit_transforms.get(name, (1.0, 0.0))
+                transformed = (
+                    float(configured_bounds[0]) * reflect + offset,
+                    float(configured_bounds[1]) * reflect + offset,
+                )
+                joint_limit_analysis[name] = {
+                    "configured_lower_rad": float(configured_bounds[0]),
+                    "configured_upper_rad": float(configured_bounds[1]),
+                    "urdf_analysis_lower_rad": min(transformed),
+                    "urdf_analysis_upper_rad": max(transformed),
+                    "transform_reflection": float(reflect),
+                    "transform_offset_rad": float(offset),
+                    "used_for_control": False,
+                }
             actual = joint_actual.get(name)
             target = joint_target.get(name)
             planned_range = self.last_trajectory_joint_range.get(name, {})
@@ -762,11 +932,26 @@ class OpenArmXCSVCircle(Node):
                 "trajectory_max_rad": planned_range.get("max")
             }
 
+        if (
+            self.telemetry_execution_started_monotonic is not None
+            and self.telemetry_execution_duration_sec is not None
+        ):
+            execution_elapsed = max(
+                0.0,
+                time.monotonic() - self.telemetry_execution_started_monotonic
+            )
+        else:
+            execution_elapsed = None
+
         payload = {
             "timestamp": time.time(),
+            "telemetry_sequence": int(self.telemetry_sequence + 1),
+            "telemetry_role": "OBSERVATION_ONLY",
+            "control_path_unchanged": True,
             "config_path": self.config_path,
             "config": self.player_config,
             "joint_limit_state": joint_limit_state,
+            "joint_limit_analysis": joint_limit_analysis,
             "stage": self.telemetry_stage,
             "execute_enabled": bool(self.execute_enabled),
             "csv_path": self.csv_path,
@@ -778,7 +963,15 @@ class OpenArmXCSVCircle(Node):
             "total": total,
             "progress": 100.0 * completed / total if total else 0.0,
             "target_pose": list(self.telemetry_target_pose) if self.telemetry_target_pose is not None else None,
-            "actual_pose": list(self.telemetry_actual_pose) if self.telemetry_actual_pose is not None else None,
+            "actual_pose": list(analysis_actual_pose) if analysis_actual_pose is not None else None,
+            "actual_pose_source": (
+                "TF_AT_JOINT_STATE_STAMP"
+                if synchronized_tf_available else "PLAYER_LATEST_TF_SNAPSHOT"
+            ),
+            "actual_pose_time_aligned": bool(synchronized_tf_available),
+            "actual_pose_tf_stamp": synchronized_tf_stamp,
+            "actual_pose_tf_age_sec": synchronized_tf_age,
+            "joint_state_source_stamp": joint_state_source_stamp,
             "position_error_m": position_error,
             "position_error_xyz_m": position_error_xyz,
             "orientation_error_rad": orientation_error,
@@ -804,12 +997,26 @@ class OpenArmXCSVCircle(Node):
             "last_servo_angular_command_rps": list(self.telemetry_last_angular_command),
             "servo_command_frame": self.telemetry_command_frame,
             "joint_actual_rad": joint_actual,
+            "joint_desired_rad": joint_desired,
+            "joint_tracking_error_rad": joint_tracking_error,
+            "joint_goal_error_rad": joint_goal_error,
+            "joint_actual_velocity_rad_s": joint_actual_velocity,
+            "joint_effort_nm": joint_effort,
+            "joint_feedback_velocity_available": bool(joint_actual_velocity),
+            "joint_feedback_effort_available": bool(joint_effort),
             "joint_feedback_topic": "/joint_states",
             "joint_feedback_age_sec": joint_feedback_age,
             "joint_feedback_fresh": bool(joint_feedback_fresh),
             "joint_feedback_stamp": joint_feedback_stamp,
             "joint_feedback_publishers": list(self.joint_feedback_publishers),
             "joint_target_rad": joint_target,
+            "trajectory_execution_active": (
+                self.telemetry_execution_started_monotonic is not None
+                and self.telemetry_execution_finished_monotonic is None
+            ),
+            "trajectory_execution_elapsed_sec": execution_elapsed,
+            "trajectory_execution_duration_sec": self.telemetry_execution_duration_sec,
+            "trajectory_interpolation_excess_age_sec": desired_age,
             "joint_error_rad": joint_error,
             "linear_correction_mps": list(self.telemetry_linear_correction),
             "angular_correction_rps": list(self.telemetry_angular_correction),
@@ -817,6 +1024,8 @@ class OpenArmXCSVCircle(Node):
             "fault": self.telemetry_fault,
             "last_error": self.telemetry_last_error
         }
+        self.telemetry_sequence += 1
+        payload["telemetry_sequence"] = int(self.telemetry_sequence)
         self.last_telemetry_payload = payload
         self.telemetry_recent_samples.append(payload)
         if len(self.telemetry_recent_samples) > 300:
@@ -825,6 +1034,14 @@ class OpenArmXCSVCircle(Node):
         msg.data = json.dumps(payload, separators=(",", ":"), allow_nan=False)
         self.telemetry_pub.publish(msg)
         self.last_telemetry_publish = now
+
+    def stop_telemetry_worker(self):
+        self.telemetry_worker_stop.set()
+        self.telemetry_worker_wakeup.set()
+        thread = self.telemetry_worker_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.5)
+        self.telemetry_worker_thread = None
 
     def persist_failure_record(self, traceback_text=""):
         """Persist the complete final failure snapshot before ROS shutdown."""
@@ -1838,6 +2055,28 @@ class OpenArmXCSVCircle(Node):
             raise RuntimeError("MoveIt rejected trajectory")
 
         self.active_execute_goal = goal_handle
+
+        # Telemetry-only execution clock.  It starts when MoveIt accepts the
+        # trajectory, so DESIRED(t) is aligned to the controller's accepted
+        # execution interval rather than to request-submission time.
+        points = []
+        for point in trajectory.joint_trajectory.points:
+            seconds = (
+                point.time_from_start.sec
+                + point.time_from_start.nanosec / 1e9
+            )
+            points.append((
+                float(seconds),
+                tuple(float(value) for value in point.positions)
+            ))
+        self.telemetry_execution_trajectory = tuple(points)
+        self.telemetry_execution_duration_sec = (
+            float(points[-1][0]) if points else None
+        )
+        self.telemetry_execution_started_monotonic = time.monotonic()
+        self.telemetry_execution_finished_monotonic = None
+        self.publish_telemetry(stage="MOVEIT_EXECUTION", force=True)
+
         result_future = goal_handle.get_result_async()
         cancel_requested = False
         result_start = time.monotonic()
@@ -1910,6 +2149,9 @@ class OpenArmXCSVCircle(Node):
                 "MoveIt trajectory cancellation finished; CSV playback will not advance to another waypoint"
             )
             raise StopRequested("CSV playback stopped by operator")
+
+        self.telemetry_execution_finished_monotonic = time.monotonic()
+        self.publish_telemetry(stage="MOVEIT_EXECUTION_COMPLETE", force=True)
 
         if wrapped_result is None:
             raise RuntimeError("MoveIt returned no result")
@@ -2607,6 +2849,11 @@ def main():
                     node.get_logger().error(
                         f"STOP & HOLD pose confirmation failed: {exc}"
                     )
+
+        try:
+            node.stop_telemetry_worker()
+        except Exception:
+            pass
 
         node.destroy_node()
 
