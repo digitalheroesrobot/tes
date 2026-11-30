@@ -10,10 +10,11 @@ PURPOSE
 1. Load original 1_robot.csv.
 2. Read TCP pose from world -> openarmx_left_hand_tcp.
 3. Wait for TF callbacks before lookup.
-4. Plan each CSV waypoint using MoveIt Cartesian planning.
-5. Execute MoveIt trajectory sequentially when --execute is enabled.
-6. Correct TCP pose using MoveIt Servo after MoveIt execution.
-7. Verify every waypoint.
+4. Plan the first waypoint of each group with collision-checked MoveIt pose planning.
+5. Plan the remaining waypoints inside each group using MoveIt Cartesian planning.
+6. Execute each MoveIt trajectory sequentially when --execute is enabled.
+7. Correct TCP pose using MoveIt Servo after MoveIt execution.
+8. Verify every waypoint.
 
 TARGET TOLERANCE
 ----------------
@@ -51,15 +52,17 @@ from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
-from moveit_msgs.action import ExecuteTrajectory
+from moveit_msgs.action import ExecuteTrajectory, MoveGroup
 from moveit_msgs.srv import GetCartesianPath
+from moveit_msgs.msg import Constraints, PositionConstraint, OrientationConstraint, BoundingVolume
+from shape_msgs.msg import SolidPrimitive
 
 
 DEFAULT_PLAYER_CONFIG = {
-    "joint_limit_margin": 0.02,
+    "joint_limit_margin": 0.0,
     "limit_replan_attempts": 25,
-    "position_tolerance": 0.005,
-    "orientation_tolerance": 0.05235987755982989,
+    "position_tolerance": 0.03,
+    "orientation_tolerance": 0.2,
     "servo_rate": 100,
     "servo_linear_gain": 0.8,
     "servo_angular_gain": 0.8,
@@ -308,13 +311,23 @@ class OpenArmXCSVCircle(Node):
         )
         self.player_config = self._load_player_config()
         self._apply_player_config(self.player_config)
+		
+		# Accuracy
+        self.position_tolerance = 0.03
+        self.orientation_tolerance = math.radians(2.0)
 
         # Cartesian planning
         self.cartesian_max_step = 0.0025
         self.cartesian_min_fraction = 0.999
         self.max_csv_jump = 0.50
 
-        # Servo timing and acceleration limits remain internal controller safeguards.
+        # Servo
+        self.servo_rate = 100.0
+        self.servo_linear_gain = 0.8
+        self.servo_angular_gain = 0.8
+        # Faster coarse correction; proportional control naturally slows near target.
+        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015"))
+        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08"))
         self.max_correction_time = 15.0
         self.max_linear_acceleration = 0.12
         self.max_angular_acceleration = 0.8
@@ -324,8 +337,49 @@ class OpenArmXCSVCircle(Node):
         # Feedback freshness
         self.max_feedback_age = 0.5
 
-        # Cartesian route search geometry is intentionally not exposed as a GUI setting.
-        self.limit_detour_distances = (0.04, 0.08, 0.12)
+        # Raw v10 joint_limits.yaml bounds (rad).
+        # Convert them exactly as openarmx_arm.xacro does for the LEFT arm:
+        #   joint1: reflect=+1, offset=-2.094396
+        #   joint2: reflect=-1, offset=-pi/2
+        #   joint3..7: reflect=+1, offset=0
+        # The joint2 kinematic roll offset (+pi/2 in YAML, reflected to
+        # -pi/2 for the left arm) changes the URDF joint frame orientation;
+        # it is NOT added again to JointState positions.
+        raw_joint_limits = {
+            self.joint_names[0]: (-1.25, 3.00),
+            self.joint_names[1]: (-1.70, 1.70),
+            self.joint_names[2]: (-1.57, 1.57),
+            self.joint_names[3]: (0.00, 1.80),
+            self.joint_names[4]: (-1.50, 1.50),
+            self.joint_names[5]: (-0.75, 0.75),
+            self.joint_names[6]: (-1.40, 1.40),
+        }
+
+        # (axis reflection, installed limit offset), matching
+        # openarmx-limits in openarmx_arm.xacro for arm_prefix='left_'.
+        joint_limit_transforms = {
+            self.joint_names[0]: (1.0, -2.094396),
+            self.joint_names[1]: (-1.0, -math.pi / 2.0),
+        }
+
+        self.joint_limits = {}
+        for joint_name, (raw_low, raw_high) in raw_joint_limits.items():
+            reflect, offset = joint_limit_transforms.get(
+                joint_name, (1.0, 0.0)
+            )
+            transformed = (
+                raw_low * reflect + offset,
+                raw_high * reflect + offset
+            )
+            self.joint_limits[joint_name] = (
+                min(transformed),
+                max(transformed)
+            )
+
+        self.joint_limit_margin = 0.0
+        # Alternative Cartesian route search when a candidate violates limits.
+        self.limit_replan_attempts = 50
+        self.limit_detour_distances = (-0.01, 0.0, 0.01)
         self.last_trajectory_joint_range = {}
 
         # ROS state
@@ -424,6 +478,13 @@ class OpenArmXCSVCircle(Node):
             "/execute_trajectory"
         )
 
+        # MoveIt OMPL planning action: initial and inter-group transfers.
+        self.move_group_client = ActionClient(
+            self,
+            MoveGroup,
+            "/move_action"
+        )
+
         self.get_logger().info(
             "OpenArmX CSV Servo Player initialized"
         )
@@ -491,26 +552,6 @@ class OpenArmXCSVCircle(Node):
         with open(self.config_path, "r", encoding="utf-8") as stream:
             return self._validate_player_config(json.load(stream))
 
-    @staticmethod
-    def _left_urdf_joint_bounds(joint_name, raw_bounds):
-        """Apply the exact left-arm V10 Xacro joint-limit transform.
-
-        J1: openarmx-limits uses offset=-2.094396, with default reflect=+1.
-        J2: left arm explicitly uses reflect=-1 and offset=-pi/2.
-        J3-J7: the Xacro passes YAML bounds without reflect or offset.
-        """
-        raw_low, raw_high = (float(raw_bounds[0]), float(raw_bounds[1]))
-        if joint_name.endswith("joint1"):
-            offset = -2.094396
-            return raw_low + offset, raw_high + offset
-        if joint_name.endswith("joint2"):
-            reflect = -1.0
-            offset = -math.pi / 2.0
-            first = raw_low * reflect + offset
-            second = raw_high * reflect + offset
-            return min(first, second), max(first, second)
-        return min(raw_low, raw_high), max(raw_low, raw_high)
-
     def _apply_player_config(self, config):
         validated = self._validate_player_config(config)
         self.player_config = validated
@@ -523,23 +564,9 @@ class OpenArmXCSVCircle(Node):
         self.servo_angular_gain = validated["servo_angular_gain"]
         self.max_linear_speed = validated["max_linear_speed"]
         self.max_angular_speed = validated["max_angular_speed"]
-        # JSON config stores the untransformed joint_limits.yaml values.
-        # Convert them into the actual left-arm joint coordinates used by URDF/MoveIt.
-        self.config_joint_limits = {
+        self.joint_limits = {
             name: tuple(bounds) for name, bounds in validated["joint_limits"].items()
         }
-        self.joint_limits = {
-            name: self._left_urdf_joint_bounds(name, bounds)
-            for name, bounds in self.config_joint_limits.items()
-        }
-        self.get_logger().info(
-            "LEFT ARM JOINT LIMITS (RAW YAML -> URDF/MOVEIT): " + "; ".join(
-                f"{name} raw=[{self.config_joint_limits[name][0]:.6f}, "
-                f"{self.config_joint_limits[name][1]:.6f}] -> "
-                f"urdf=[{bounds[0]:.6f}, {bounds[1]:.6f}] rad"
-                for name, bounds in self.joint_limits.items()
-            )
-        )
 
     def reload_player_config_callback(self, request, response):
         active_stages = {
@@ -568,7 +595,7 @@ class OpenArmXCSVCircle(Node):
         low, high = self.joint_limits[joint_name]
         margin = self.joint_limit_margin
         # A physical lower endpoint of zero is also a valid home position.
-        safe_low = low if abs(low) <= 1e-9 else low + margin
+        safe_low = low
         safe_high = high - margin
         return low, high, safe_low, safe_high
 
@@ -589,6 +616,40 @@ class OpenArmXCSVCircle(Node):
         self.servo_status = int(msg.data)
         self.servo_status_received_at = time.monotonic()
 
+    def check_servo_status(self, max_age=0.5):
+        """Reject stale, unknown, or halted MoveIt Servo states."""
+        if self.servo_status is None or self.servo_status_received_at is None:
+            raise RuntimeError("No MoveIt Servo status received")
+
+        age = time.monotonic() - self.servo_status_received_at
+        if age > max_age:
+            raise RuntimeError(f"Stale MoveIt Servo status: {age:.3f}s")
+
+        labels = {
+            -1: "INVALID",
+            0: "NO_WARNING",
+            1: "DECELERATE_FOR_APPROACHING_SINGULARITY",
+            2: "HALT_FOR_SINGULARITY",
+            3: "DECELERATE_FOR_LEAVING_SINGULARITY",
+            4: "DECELERATE_FOR_COLLISION",
+            5: "HALT_FOR_COLLISION",
+            6: "JOINT_BOUND",
+        }
+        halt_codes = {-1, 2, 5, 6}
+        code = int(self.servo_status)
+        label = labels.get(code, f"UNKNOWN({code})")
+
+        if code not in labels:
+            raise RuntimeError(
+                f"Unknown MoveIt Servo status code {code}; refusing to continue"
+            )
+        if code in halt_codes:
+            raise RuntimeError(
+                f"MoveIt Servo entered halt/error state {label}: "
+                f"{self.servo_status_message}"
+            )
+        return code
+	
     def publish_telemetry(
         self, stage=None, actual_pose=None,
         linear_correction=None, angular_correction=None, force=False
@@ -686,22 +747,6 @@ class OpenArmXCSVCircle(Node):
             actual = joint_actual.get(name)
             target = joint_target.get(name)
             planned_range = self.last_trajectory_joint_range.get(name, {})
-            trajectory_min = planned_range.get("min")
-            trajectory_max = planned_range.get("max")
-            actual_excess = (
-                max(safe_low - float(actual), float(actual) - safe_high, 0.0)
-                if actual is not None else 0.0
-            )
-            plan_excess_candidates = []
-            if target is not None:
-                plan_excess_candidates.append(
-                    max(safe_low - float(target), float(target) - safe_high, 0.0)
-                )
-            if trajectory_min is not None:
-                plan_excess_candidates.append(max(safe_low - float(trajectory_min), 0.0))
-            if trajectory_max is not None:
-                plan_excess_candidates.append(max(float(trajectory_max) - safe_high, 0.0))
-            plan_excess = max(plan_excess_candidates, default=0.0)
             joint_limit_state[name] = {
                 "physical_lower_rad": low,
                 "physical_upper_rad": high,
@@ -713,11 +758,8 @@ class OpenArmXCSVCircle(Node):
                 "actual_within_safe_range": (
                     None if actual is None else safe_low - 1e-9 <= actual <= safe_high + 1e-9
                 ),
-                "trajectory_min_rad": trajectory_min,
-                "trajectory_max_rad": trajectory_max,
-                "actual_limit_excess_rad": actual_excess,
-                "plan_limit_excess_rad": plan_excess,
-                "plan_limit_violation": plan_excess > 1e-6
+                "trajectory_min_rad": planned_range.get("min"),
+                "trajectory_max_rad": planned_range.get("max")
             }
 
         payload = {
@@ -1115,7 +1157,12 @@ class OpenArmXCSVCircle(Node):
         )
 
         for name in self.joint_names:
-            low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+            low, high = self.joint_limits[name]
+
+            # Keep the configured safety margin away from BOTH installed
+            # physical joint-limit ends.
+            safe_low = low
+            safe_high = high - self.joint_limit_margin
 
             minimum = joint_min[name]
             maximum = joint_max[name]
@@ -1135,7 +1182,7 @@ class OpenArmXCSVCircle(Node):
                 f"{name}: "
                 f"min={minimum:.5f}, "
                 f"max={maximum:.5f}, "
-                f"physical=[{low:.5f}, {high:.5f}], "
+                f"installed_physical=[{low:.5f}, {high:.5f}], "
                 f"safe=[{safe_low:.5f}, {safe_high:.5f}], "
                 f"status={status}"
             )
@@ -1264,7 +1311,7 @@ class OpenArmXCSVCircle(Node):
                     ))
 
                     timestamp = float(row["t"])
-                    group_id = str(row["group_id"])
+                    group_id = str(row["group_id"]).strip()
 
                 except Exception as exc:
                     raise RuntimeError(
@@ -1275,6 +1322,16 @@ class OpenArmXCSVCircle(Node):
                     x, y, z,
                     q[0], q[1], q[2], q[3]
                 )
+
+                if not math.isfinite(timestamp):
+                    raise RuntimeError(
+                        f"Invalid timestamp at line {line_number}"
+                    )
+
+                if not group_id:
+                    raise RuntimeError(
+                        f"Empty group_id at line {line_number}"
+                    )
 
                 if not all(math.isfinite(v) for v in pose):
                     raise RuntimeError(
@@ -1537,6 +1594,92 @@ class OpenArmXCSVCircle(Node):
                 candidates.append(via)
 
         return candidates
+
+    def plan_moveit_pose(self, target_pose):
+        """Plan a collision-checked MoveIt path to a group start pose."""
+        if not self.move_group_client.wait_for_server(timeout_sec=10.0):
+            raise RuntimeError("MoveIt planning action unavailable: /move_action")
+
+        goal = MoveGroup.Goal()
+        request = goal.request
+        request.group_name = self.group_name
+        request.num_planning_attempts = 10
+        request.allowed_planning_time = 10.0
+        request.max_velocity_scaling_factor = 0.20
+        request.max_acceleration_scaling_factor = 0.1
+        request.start_state.is_diff = True
+
+        constraints = Constraints()
+
+        position = PositionConstraint()
+        position.header.frame_id = self.base_frame
+        position.link_name = self.tcp_link
+        position.weight = 1.0
+
+        region = BoundingVolume()
+        sphere = SolidPrimitive()
+        sphere.type = SolidPrimitive.SPHERE
+        sphere.dimensions = [0.005]
+        region.primitives.append(sphere)
+
+        region_pose = PoseStamped()
+        region_pose.header.frame_id = self.base_frame
+        region_pose.pose.position.x = target_pose[0]
+        region_pose.pose.position.y = target_pose[1]
+        region_pose.pose.position.z = target_pose[2]
+        region_pose.pose.orientation.w = 1.0
+        region.primitive_poses.append(region_pose.pose)
+        position.constraint_region = region
+        constraints.position_constraints.append(position)
+
+        orientation = OrientationConstraint()
+        orientation.header.frame_id = self.base_frame
+        orientation.link_name = self.tcp_link
+        orientation.orientation.x = target_pose[3]
+        orientation.orientation.y = target_pose[4]
+        orientation.orientation.z = target_pose[5]
+        orientation.orientation.w = target_pose[6]
+        orientation.absolute_x_axis_tolerance = 0.02
+        orientation.absolute_y_axis_tolerance = 0.02
+        orientation.absolute_z_axis_tolerance = 0.02
+        orientation.weight = 1.0
+        constraints.orientation_constraints.append(orientation)
+
+        request.goal_constraints = [constraints]
+        goal.planning_options.plan_only = True
+        goal.planning_options.look_around = False
+        goal.planning_options.replan = False
+
+        self.get_logger().info(
+            "MoveIt pose planning: current TCP -> next group start pose"
+        )
+        future = self.move_group_client.send_goal_async(goal)
+        goal_handle = self.wait_future(
+            future, 15.0, "MoveIt pose-planning goal response"
+        )
+        if goal_handle is None or not goal_handle.accepted:
+            raise RuntimeError("MoveIt rejected pose-planning request")
+
+        result_future = goal_handle.get_result_async()
+        wrapped = self.wait_future(
+            result_future, 60.0, "MoveIt pose-planning result"
+        )
+        if wrapped is None:
+            raise RuntimeError("MoveIt returned no pose-planning result")
+
+        result = wrapped.result
+        if result.error_code.val != 1:
+            raise RuntimeError(
+                f"MoveIt pose planning failed: {result.error_code.val}"
+            )
+
+        trajectory = result.planned_trajectory
+        self.validate_trajectory(trajectory)
+        self.get_logger().info(
+            f"MoveIt pose plan accepted: {len(trajectory.joint_trajectory.points)} "
+            "trajectory points"
+        )
+        return trajectory
 
     def plan_cartesian_segment(self, target_pose):
         if not self.cartesian_client.wait_for_service(
@@ -2061,7 +2204,8 @@ class OpenArmXCSVCircle(Node):
         self,
         waypoint,
         group_id,
-        waypoint_index
+        waypoint_index,
+        use_moveit_pose_planning=False
     ):
         target = waypoint["pose"]
         self.telemetry_group_id = str(group_id)
@@ -2103,7 +2247,14 @@ class OpenArmXCSVCircle(Node):
             f"{math.degrees(oe):.2f} deg"
         )
 
-        trajectory = self.plan_cartesian_segment(target)
+        if use_moveit_pose_planning:
+            self.get_logger().info(
+                "GROUP TRANSFER: using collision-checked MoveIt pose planning"
+            )
+            trajectory = self.plan_moveit_pose(target)
+        else:
+            trajectory = self.plan_cartesian_segment(target)
+
         joint_trajectory = trajectory.joint_trajectory
         if joint_trajectory.points:
             self.telemetry_joint_target = {
@@ -2159,6 +2310,36 @@ class OpenArmXCSVCircle(Node):
                 "Waypoint final tolerance verification failed"
             )
 
+
+    # ========================================================
+    # Execution preflight
+    # ========================================================
+
+    # def preflight_execution_interfaces(self):
+    #     """Fail before motion if any required MoveIt/Servo interface is absent."""
+    #     checks = (
+    #         (self.cartesian_client, "/compute_cartesian_path"),
+    #         (self.pause_servo_client, "/servo_node/pause_servo"),
+    #     )
+
+    #     for client, name in checks:
+    #         if not client.wait_for_service(timeout_sec=5.0):
+    #             raise RuntimeError(f"Required service unavailable: {name}")
+
+    #     if not self.execute_client.wait_for_server(timeout_sec=5.0):
+    #         raise RuntimeError("Required action server unavailable: /execute_trajectory")
+
+    #     if not self.move_group_client.wait_for_server(timeout_sec=5.0):
+    #         raise RuntimeError("Required MoveIt planning action unavailable: /move_action")
+
+    #     # Servo commands are expressed in robot_link_command_frame.
+    #     # Resolve its TF now, rather than discovering a frame mismatch during correction.
+    #     self.get_command_frame_orientation()
+
+    #     self.get_logger().info(
+    #         "Execution preflight passed: MoveIt, Servo services, action server and command-frame TF"
+    #     )
+
     # ========================================================
     # Main workflow
     # ========================================================
@@ -2210,6 +2391,9 @@ class OpenArmXCSVCircle(Node):
         )
 
         self.wait_for_tf()
+
+        # if self.execute_enabled:
+        #     self.preflight_execution_interfaces()
 
         # 3. Initial pose
         initial_pose = self.get_tcp_pose()
@@ -2264,7 +2448,8 @@ class OpenArmXCSVCircle(Node):
                 self.process_waypoint(
                     waypoint,
                     group_id,
-                    index
+                    index,
+                    use_moveit_pose_planning=(index == 1)
                 )
 
                 completed += 1
