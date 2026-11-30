@@ -59,47 +59,33 @@ from moveit_msgs.msg import Constraints, PositionConstraint, OrientationConstrai
 from shape_msgs.msg import SolidPrimitive
 
 
-DEFAULT_PLAYER_CONFIG = {
-    "joint_limit_margin": 0.0,
-    "limit_replan_attempts": 25,
-    "position_tolerance": 0.03,
-    "orientation_tolerance": 0.2,
-    "servo_rate": 100,
-    "servo_linear_gain": 0.8,
-    "servo_angular_gain": 0.8,
-    "max_linear_speed": 0.015,
-    "max_angular_speed": 0.08,
-    "joint_limits": {
-        "openarmx_left_joint1": [
-            -1.25,
-            3
-        ],
-        "openarmx_left_joint2": [
-            -1.7,
-            1.7
-        ],
-        "openarmx_left_joint3": [
-            -1.57,
-            1.57
-        ],
-        "openarmx_left_joint4": [
-            0,
-            1.8
-        ],
-        "openarmx_left_joint5": [
-            -1.5,
-            1.5
-        ],
-        "openarmx_left_joint6": [
-            -0.75,
-            0.75
-        ],
-        "openarmx_left_joint7": [
-            -1.4,
-            1.4
-        ]
-    }
-}
+PLAYER_JOINT_NAMES = tuple(
+    f"openarmx_left_joint{i}"
+    for i in range(1, 8)
+)
+
+REQUIRED_PLAYER_CONFIG_KEYS = frozenset({
+    "joint_limit_margin",
+    "limit_replan_attempts",
+    "position_tolerance",
+    "orientation_tolerance",
+    "servo_rate",
+    "servo_linear_gain",
+    "servo_angular_gain",
+    "max_linear_speed",
+    "max_angular_speed",
+    "cartesian_max_step",
+    "cartesian_min_fraction",
+    "max_csv_jump",
+    "max_correction_time",
+    "max_linear_acceleration",
+    "max_angular_acceleration",
+    "servo_log_period",
+    "command_tf_cache_period",
+    "max_feedback_age",
+    "limit_detour_distances",
+    "joint_limits",
+})
 
 class JointLimitMarginError(RuntimeError):
     """Raised when a planned trajectory violates the configured joint safety margin."""
@@ -321,84 +307,18 @@ class OpenArmXCSVCircle(Node):
             self
         )
 
-        # Motion and safety settings are loaded from the adjacent JSON file.
+        # Motion and safety settings are loaded exclusively from the adjacent
+        # JSON file. The JSON file is the single source of truth; there are
+        # intentionally no Python fallback values or duplicate motion values.
         self.config_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)),
             "openarmx_csv_servo_player_config.json"
         )
         self.player_config = self._load_player_config()
         self._apply_player_config(self.player_config)
-		
-		# Accuracy
-        self.position_tolerance = 0.03
-        self.orientation_tolerance = math.radians(2.0)
 
-        # Cartesian planning
-        self.cartesian_max_step = 0.0025
-        self.cartesian_min_fraction = 0.999
-        self.max_csv_jump = 0.50
-
-        # Servo
-        self.servo_rate = 100.0
-        self.servo_linear_gain = 0.8
-        self.servo_angular_gain = 0.8
-        # Faster coarse correction; proportional control naturally slows near target.
-        self.max_linear_speed = float(os.environ.get("OPENARMX_SERVO_LINEAR_SPEED", "0.015"))
-        self.max_angular_speed = float(os.environ.get("OPENARMX_SERVO_ANGULAR_SPEED", "0.08"))
-        self.max_correction_time = 15.0
-        self.max_linear_acceleration = 0.12
-        self.max_angular_acceleration = 0.8
-        self.servo_log_period = 0.25
-        self.command_tf_cache_period = 0.5
-
-        # Feedback freshness
-        self.max_feedback_age = 0.5
-
-        # Raw v10 joint_limits.yaml bounds (rad).
-        # Convert them exactly as openarmx_arm.xacro does for the LEFT arm:
-        #   joint1: reflect=+1, offset=-2.094396
-        #   joint2: reflect=-1, offset=-pi/2
-        #   joint3..7: reflect=+1, offset=0
-        # The joint2 kinematic roll offset (+pi/2 in YAML, reflected to
-        # -pi/2 for the left arm) changes the URDF joint frame orientation;
-        # it is NOT added again to JointState positions.
-        raw_joint_limits = {
-            self.joint_names[0]: (-1.25, 3.00),
-            self.joint_names[1]: (-1.70, 1.70),
-            self.joint_names[2]: (-1.57, 1.57),
-            self.joint_names[3]: (0.00, 1.80),
-            self.joint_names[4]: (-1.50, 1.50),
-            self.joint_names[5]: (-0.75, 0.75),
-            self.joint_names[6]: (-1.40, 1.40),
-        }
-
-        # (axis reflection, installed limit offset), matching
-        # openarmx-limits in openarmx_arm.xacro for arm_prefix='left_'.
-        joint_limit_transforms = {
-            self.joint_names[0]: (1.0, -2.094396),
-            self.joint_names[1]: (-1.0, -math.pi / 2.0),
-        }
-
-        self.joint_limits = {}
-        for joint_name, (raw_low, raw_high) in raw_joint_limits.items():
-            reflect, offset = joint_limit_transforms.get(
-                joint_name, (1.0, 0.0)
-            )
-            transformed = (
-                raw_low * reflect + offset,
-                raw_high * reflect + offset
-            )
-            self.joint_limits[joint_name] = (
-                min(transformed),
-                max(transformed)
-            )
-
-        self.joint_limit_margin = 0.0
-        # Alternative Cartesian route search when a candidate violates limits.
-        self.limit_replan_attempts = 50
-        self.limit_detour_distances = (-0.01, 0.0, 0.01)
         self.last_trajectory_joint_range = {}
-
+        
         # ROS state
         self.joint_state = None
         self.joint_state_received_at = None
@@ -523,7 +443,7 @@ class OpenArmXCSVCircle(Node):
 
     @staticmethod
     def _validate_player_config(config):
-        required = set(DEFAULT_PLAYER_CONFIG)
+        required = REQUIRED_PLAYER_CONFIG_KEYS
         if not isinstance(config, dict) or set(config) != required:
             present = set(config) if isinstance(config, dict) else set()
             raise ValueError(
@@ -533,7 +453,12 @@ class OpenArmXCSVCircle(Node):
         normalized = dict(config)
         for key in (
             "position_tolerance", "orientation_tolerance", "servo_rate",
-            "max_linear_speed", "max_angular_speed"
+            "max_linear_speed", "max_angular_speed",
+            "cartesian_max_step", "cartesian_min_fraction",
+            "max_csv_jump", "max_correction_time",
+            "max_linear_acceleration", "max_angular_acceleration",
+            "servo_log_period", "command_tf_cache_period",
+            "max_feedback_age"
         ):
             value = float(config[key])
             if not math.isfinite(value) or value <= 0.0:
@@ -552,12 +477,12 @@ class OpenArmXCSVCircle(Node):
         normalized["limit_replan_attempts"] = attempts
 
         limits = config["joint_limits"]
-        expected_names = set(DEFAULT_PLAYER_CONFIG["joint_limits"])
+        expected_names = set(PLAYER_JOINT_NAMES)
         if not isinstance(limits, dict) or set(limits) != expected_names:
             raise ValueError("joint_limits must contain exactly left arm joints 1 through 7")
         margin = normalized["joint_limit_margin"]
         normalized_limits = {}
-        for name in DEFAULT_PLAYER_CONFIG["joint_limits"]:
+        for name in PLAYER_JOINT_NAMES:
             bounds = limits[name]
             if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
                 raise ValueError(f"{name} must have [lower, upper] bounds")
@@ -568,6 +493,20 @@ class OpenArmXCSVCircle(Node):
             if lower_margin + margin >= high - low:
                 raise ValueError(f"joint_limit_margin is too large for {name}")
             normalized_limits[name] = [low, high]
+        detours = config["limit_detour_distances"]
+        if not isinstance(detours, (list, tuple)) or not detours:
+            raise ValueError("limit_detour_distances must be a non-empty list")
+        normalized_detours = []
+        for value in detours:
+            value = float(value)
+            if not math.isfinite(value):
+                raise ValueError("limit_detour_distances must contain finite numbers")
+            normalized_detours.append(value)
+        normalized["limit_detour_distances"] = normalized_detours
+
+        if not (0.0 < normalized["cartesian_min_fraction"] <= 1.0):
+            raise ValueError("cartesian_min_fraction must be > 0 and <= 1")
+
         normalized["joint_limits"] = normalized_limits
         return normalized
 
@@ -591,6 +530,16 @@ class OpenArmXCSVCircle(Node):
         self.servo_angular_gain = validated["servo_angular_gain"]
         self.max_linear_speed = validated["max_linear_speed"]
         self.max_angular_speed = validated["max_angular_speed"]
+        self.cartesian_max_step = validated["cartesian_max_step"]
+        self.cartesian_min_fraction = validated["cartesian_min_fraction"]
+        self.max_csv_jump = validated["max_csv_jump"]
+        self.max_correction_time = validated["max_correction_time"]
+        self.max_linear_acceleration = validated["max_linear_acceleration"]
+        self.max_angular_acceleration = validated["max_angular_acceleration"]
+        self.servo_log_period = validated["servo_log_period"]
+        self.command_tf_cache_period = validated["command_tf_cache_period"]
+        self.max_feedback_age = validated["max_feedback_age"]
+        self.limit_detour_distances = tuple(validated["limit_detour_distances"])
         self.joint_limits = {
             name: tuple(bounds) for name, bounds in validated["joint_limits"].items()
         }
