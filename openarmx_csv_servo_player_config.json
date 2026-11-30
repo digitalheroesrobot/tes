@@ -1,9 +1,9 @@
 {
-    "joint_limit_margin": 0.001,
-    "limit_replan_attempts": 25,
-    "position_tolerance": 0.005,
-    "orientation_tolerance": 0.05235987755982989,
-    "servo_rate": 100,
+    "joint_limit_margin": 0.0,
+    "limit_replan_attempts": 50,
+    "position_tolerance": 0.03,
+    "orientation_tolerance": 0.2,
+    "servo_rate": 50.0,
     "servo_linear_gain": 0.8,
     "servo_angular_gain": 0.8,
     "max_linear_speed": 0.015,
@@ -11,7 +11,7 @@
     "joint_limits": {
         "openarmx_left_joint1": [
             -1.25,
-            3
+            3.0
         ],
         "openarmx_left_joint2": [
             -1.7,
@@ -22,7 +22,7 @@
             1.57
         ],
         "openarmx_left_joint4": [
-            0,
+            0.0,
             1.8
         ],
         "openarmx_left_joint5": [
