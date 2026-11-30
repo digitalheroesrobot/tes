@@ -775,15 +775,11 @@ class OpenArmXCSVCircle(Node):
         if self.joint_state_received_at is not None:
             joint_feedback_age = max(0.0, time.monotonic() - self.joint_state_received_at)
             joint_feedback_fresh = joint_feedback_age <= self.max_feedback_age
-        if now - self.joint_feedback_publishers_checked_at >= 1.0:
-            try:
-                self.joint_feedback_publishers = sorted({
-                    info.node_name
-                    for info in self.get_publishers_info_by_topic("/joint_states")
-                })
-            except Exception:
-                self.joint_feedback_publishers = []
-            self.joint_feedback_publishers_checked_at = now
+        # Deliberately do not query the ROS graph from the telemetry worker.
+        # Publisher discovery can create DDS graph traffic; source freshness is
+        # sufficient for this observation contract and keeps monitoring isolated
+        # from robot-control communications.
+        self.joint_feedback_publishers = []
         if self.joint_state is not None:
             stamp = self.joint_state.header.stamp
             joint_feedback_stamp = f"{int(stamp.sec)}.{int(stamp.nanosec):09d}"
