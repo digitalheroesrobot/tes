@@ -847,10 +847,15 @@ class OpenArmXCSVCircle(Node):
                 synchronized_tf_age = max(
                     0.0, time.time() - synchronized_tf_stamp
                 )
-        if self.telemetry_target_pose is not None and self.telemetry_actual_pose is not None:
+        analysis_actual_pose = (
+            synchronized_tcp_pose
+            if synchronized_tf_available
+            else self.telemetry_actual_pose
+        )
+        if self.telemetry_target_pose is not None and analysis_actual_pose is not None:
             try:
                 pe, oe, pvec, _ = pose_errors(
-                    self.telemetry_target_pose, self.telemetry_actual_pose
+                    self.telemetry_target_pose, analysis_actual_pose
                 )
                 position_error = float(pe)
                 orientation_error = float(oe)
@@ -858,11 +863,11 @@ class OpenArmXCSVCircle(Node):
                 # positive means the actual TCP is beyond the target coordinate;
                 # negative means it has not reached the target coordinate.
                 position_error_xyz = [
-                    float(self.telemetry_actual_pose[i] - self.telemetry_target_pose[i])
+                    float(analysis_actual_pose[i] - self.telemetry_target_pose[i])
                     for i in range(3)
                 ]
                 target_q = tuple(self.telemetry_target_pose[3:7])
-                actual_q = tuple(self.telemetry_actual_pose[3:7])
+                actual_q = tuple(analysis_actual_pose[3:7])
                 if sum(a * b for a, b in zip(target_q, actual_q)) < 0.0:
                     actual_q = tuple(-v for v in actual_q)
                 quaternion_component_error = [
@@ -909,11 +914,6 @@ class OpenArmXCSVCircle(Node):
                 "trajectory_min_rad": planned_range.get("min"),
                 "trajectory_max_rad": planned_range.get("max")
             }
-
-        if synchronized_tcp_pose is not None:
-            analysis_actual_pose = synchronized_tcp_pose
-        else:
-            analysis_actual_pose = self.telemetry_actual_pose
 
         if (
             self.telemetry_execution_started_monotonic is not None
