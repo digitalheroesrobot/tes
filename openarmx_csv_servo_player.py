@@ -895,8 +895,29 @@ class OpenArmXCSVCircle(Node):
                 float(after_q[i] - before_q[i]) for i in range(4)
             ]
         joint_limit_state = {}
+        joint_limit_analysis = {}
+        limit_transforms = {
+            self.joint_names[0]: (1.0, -2.094396),
+            self.joint_names[1]: (-1.0, -math.pi / 2.0),
+        }
         for name in self.joint_names:
             low, high, safe_low, safe_high = self.effective_joint_bounds(name)
+            configured_bounds = self.player_config.get("joint_limits", {}).get(name)
+            if isinstance(configured_bounds, (list, tuple)) and len(configured_bounds) == 2:
+                reflect, offset = limit_transforms.get(name, (1.0, 0.0))
+                transformed = (
+                    float(configured_bounds[0]) * reflect + offset,
+                    float(configured_bounds[1]) * reflect + offset,
+                )
+                joint_limit_analysis[name] = {
+                    "configured_lower_rad": float(configured_bounds[0]),
+                    "configured_upper_rad": float(configured_bounds[1]),
+                    "urdf_analysis_lower_rad": min(transformed),
+                    "urdf_analysis_upper_rad": max(transformed),
+                    "transform_reflection": float(reflect),
+                    "transform_offset_rad": float(offset),
+                    "used_for_control": False,
+                }
             actual = joint_actual.get(name)
             target = joint_target.get(name)
             planned_range = self.last_trajectory_joint_range.get(name, {})
@@ -934,6 +955,7 @@ class OpenArmXCSVCircle(Node):
             "config_path": self.config_path,
             "config": self.player_config,
             "joint_limit_state": joint_limit_state,
+            "joint_limit_analysis": joint_limit_analysis,
             "stage": self.telemetry_stage,
             "execute_enabled": bool(self.execute_enabled),
             "csv_path": self.csv_path,
